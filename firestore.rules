@@ -1,0 +1,1755 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // --- Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerificationAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email == 'zaidnafees8321@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isChatDocParticipant(coll, docId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/$(coll)/$(docId)) &&
+        get(/databases/$(database)/documents/$(coll)/$(docId)).data.participantIds is list &&
+        request.auth.uid in get(/databases/$(database)/documents/$(coll)/$(docId)).data.participantIds;
+    }
+
+    function isCanonicalChatOwner(docId) {
+      return isSignedIn() && (
+        docId.matches('^' + request.auth.uid + '_[a-zA-Z0-9_\\-]+$') ||
+        docId.matches('^[a-zA-Z0-9_\\-]+_' + request.auth.uid + '$')
+      );
+    }
+
+    function isCallParticipantData(data) {
+      return isSignedIn() && (
+        data.callerId == request.auth.uid ||
+        data.receiverId == request.auth.uid
+      );
+    }
+
+    function isTerminalCallStatus(st) {
+      return st in ['ended', 'cancelled', 'rejected', 'missed', 'busy'];
+    }
+
+    function isValidCallStatusTransition(prevStatus, nextStatus) {
+      return nextStatus in [
+        'calling', 'ringing', 'accepting', 'connecting',
+        'connected', 'in_call', 'ended', 'cancelled', 'rejected', 'missed', 'busy'
+      ] &&
+      !isTerminalCallStatus(prevStatus) &&
+      (
+        !(prevStatus in ['connected', 'in_call']) ||
+        nextStatus in ['connected', 'in_call', 'ended']
+      ) &&
+      (
+        !(prevStatus in ['accepting', 'connecting']) ||
+        nextStatus in ['accepting', 'connecting', 'connected', 'in_call', 'ended', 'cancelled', 'missed']
+      );
+    }
+
+    function isValidVerificationRequest(data, reqId) {
+      return data.keys().hasAll([
+          'userId',
+          'status',
+          'category',
+          'domain',
+          'applicantName',
+          'encryptionAlg',
+          'keyVersion',
+          'payloadHash',
+          'encryptedEnvelope',
+          'submittedAt',
+          'submittedAtMs',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'status',
+          'category',
+          'domain',
+          'applicantName',
+          'applicantUsername',
+          'swapsSnapshot',
+          'ratingSnapshot',
+          'encryptionAlg',
+          'keyVersion',
+          'payloadHash',
+          'encryptedEnvelope',
+          'submittedAt',
+          'submittedAtMs',
+          'updatedAt',
+          'reviewedAt',
+          'reviewedBy',
+          'assignedTier',
+          'badgeLabel',
+          'rejectionReason'
+        ]) &&
+        data.userId is string && data.userId == reqId && data.userId.size() <= 128 &&
+        data.status in ['pending', 'approved', 'rejected', 'revoked'] &&
+        data.category in ['notable', 'skilled', 'educator'] &&
+        data.domain is string && data.domain.size() > 0 && data.domain.size() <= 120 &&
+        data.applicantName is string && data.applicantName.size() > 0 && data.applicantName.size() <= 120 &&
+        (!('applicantUsername' in data) || (data.applicantUsername is string && data.applicantUsername.size() <= 60)) &&
+        (!('swapsSnapshot' in data) || (data.swapsSnapshot is int || data.swapsSnapshot is float)) &&
+        (!('ratingSnapshot' in data) || (data.ratingSnapshot is int || data.ratingSnapshot is float)) &&
+        data.encryptionAlg is string && data.encryptionAlg.size() <= 64 &&
+        data.keyVersion is string && data.keyVersion.size() <= 16 &&
+        data.payloadHash is string && data.payloadHash.size() == 64 &&
+        data.submittedAtMs is int &&
+        data.encryptedEnvelope is map &&
+        data.encryptedEnvelope.keys().hasAll(['v', 'alg', 'encryptedKey', 'iv', 'ciphertext', 'sha256']) &&
+        data.encryptedEnvelope.keys().hasOnly(['v', 'alg', 'encryptedKey', 'iv', 'ciphertext', 'sha256']) &&
+        data.encryptedEnvelope.v == 1 &&
+        data.encryptedEnvelope.alg is string && data.encryptedEnvelope.alg.size() <= 64 &&
+        data.encryptedEnvelope.encryptedKey is string && data.encryptedEnvelope.encryptedKey.size() <= 1024 &&
+        data.encryptedEnvelope.iv is string && data.encryptedEnvelope.iv.size() <= 64 &&
+        data.encryptedEnvelope.ciphertext is string && data.encryptedEnvelope.ciphertext.size() > 0 && data.encryptedEnvelope.ciphertext.size() <= 32768 &&
+        data.encryptedEnvelope.sha256 is string && data.encryptedEnvelope.sha256.size() == 64 &&
+        (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 350)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 160)) &&
+        (!('assignedTier' in data) || data.assignedTier in ['notable', 'mentor', 'creator', 'verified']) &&
+        (!('badgeLabel' in data) || (data.badgeLabel is string && data.badgeLabel.size() <= 64));
+    }
+
+    // Health check & test connectivity (Read-only, writes blocked)
+    match /test/{testId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    function isUnmodifiedOrRemovedUserKey(key) {
+      return !(key in request.resource.data) ||
+        (key in resource.data && request.resource.data[key] == resource.data[key]);
+    }
+
+    function hasNoRestrictedUserRootPiiOrTokenCreate() {
+      return !request.resource.data.keys().hasAny([
+        'email',
+        'pushToken',
+        'fcmTokens',
+        'voipToken',
+        'voipTokens',
+        'lastInvalidVoipToken',
+        'lastIP',
+        'lastDevice',
+        'lastBrowser',
+        'lastLocation',
+        'loginCount',
+        'lastLogin',
+        'lastLoginAt'
+      ]);
+    }
+
+    function hasNoRestrictedUserRootPiiOrTokenUpdate() {
+      return isUnmodifiedOrRemovedUserKey('email') &&
+        isUnmodifiedOrRemovedUserKey('pushToken') &&
+        isUnmodifiedOrRemovedUserKey('fcmTokens') &&
+        isUnmodifiedOrRemovedUserKey('voipToken') &&
+        isUnmodifiedOrRemovedUserKey('voipTokens') &&
+        isUnmodifiedOrRemovedUserKey('lastInvalidVoipToken') &&
+        isUnmodifiedOrRemovedUserKey('lastIP') &&
+        isUnmodifiedOrRemovedUserKey('lastDevice') &&
+        isUnmodifiedOrRemovedUserKey('lastBrowser') &&
+        isUnmodifiedOrRemovedUserKey('lastLocation') &&
+        isUnmodifiedOrRemovedUserKey('loginCount') &&
+        isUnmodifiedOrRemovedUserKey('lastLogin') &&
+        isUnmodifiedOrRemovedUserKey('lastLoginAt');
+    }
+
+    // 1. Users Collection
+    match /users/{userId} {
+      // Profiles are readable only by authenticated users (never unauthenticated web scrapers)
+      allow read: if isSignedIn();
+      
+      // Creating user profile (Self only upon signup - verification, reward stats, and private PII/tokens must start zeroed/absent)
+      allow create: if isOwner(userId) &&
+        request.resource.data.get('uid', userId) == userId &&
+        hasNoRestrictedUserRootPiiOrTokenCreate() &&
+        request.resource.data.get('verified', false) == false &&
+        !('verifiedBy' in request.resource.data) &&
+        !('verifiedAt' in request.resource.data) &&
+        !('verificationTier' in request.resource.data) &&
+        !('verificationBadgeLabel' in request.resource.data) &&
+        !('verificationStatus' in request.resource.data) &&
+        request.resource.data.get('points', 0) == 0 &&
+        request.resource.data.get('sessionsCount', 0) == 0 &&
+        request.resource.data.get('swapsCompleted', 0) == 0 &&
+        request.resource.data.get('swapCredits', 0) == 0 &&
+        request.resource.data.get('rating', 0) == 0 &&
+        request.resource.data.get('reviewCount', 0) == 0 &&
+        request.resource.data.get('followersCount', 0) == 0;
+      
+      // Updating user profile:
+      // Case A: Owner can update their own public profile; uid, admin-controlled verification fields, server-managed stats, and private PII/tokens remain locked
+      // Case B: Verified Admin can grant/revoke verification badge & status fields (+100 bonus points)
+      // Case C: Non-owners can ONLY update followersCount (+/- 1) backed by followers/{auth.uid} doc
+      allow update: if resource != null && (
+        (
+          isOwner(userId) &&
+          hasNoRestrictedUserRootPiiOrTokenUpdate() &&
+          request.resource.data.get('uid', userId) == resource.data.get('uid', userId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'verified',
+            'verifiedBy',
+            'verifiedAt',
+            'verificationTier',
+            'verificationBadgeLabel',
+            'verificationStatus',
+            'points',
+            'sessionsCount',
+            'swapsCompleted',
+            'swapCredits',
+            'rating',
+            'reviewCount',
+            'followersCount'
+          ])
+        ) || (
+          isVerificationAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'verified',
+            'verifiedBy',
+            'verifiedAt',
+            'verificationTier',
+            'verificationBadgeLabel',
+            'verificationStatus',
+            'points'
+          ])
+        ) || (
+          isSignedIn() &&
+          request.auth.uid != userId &&
+          // Action 1: Following/unfollowing another user (backed by followers/{uid} doc)
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followersCount']) &&
+          (
+            (
+              request.resource.data.followersCount == resource.data.get('followersCount', 0) + 1 &&
+              (
+                exists(/databases/$(database)/documents/users/$(userId)/followers/$(request.auth.uid)) ||
+                existsAfter(/databases/$(database)/documents/users/$(userId)/followers/$(request.auth.uid))
+              )
+            ) ||
+            (
+              request.resource.data.followersCount == resource.data.get('followersCount', 0) - 1 &&
+              request.resource.data.followersCount >= 0 &&
+              !existsAfter(/databases/$(database)/documents/users/$(userId)/followers/$(request.auth.uid))
+            )
+          )
+        )
+      );
+      
+      allow delete: if isOwner(userId);
+      
+      // Followers Nested Collection
+      match /followers/{followerId} {
+        allow read: if isSignedIn();
+        allow create, delete: if isSignedIn() && request.auth.uid == followerId;
+      }
+
+      // Following Nested Collection
+      match /following/{followingId} {
+        allow read: if isSignedIn();
+        allow create, delete: if isOwner(userId);
+      }
+
+      // Notifications Nested Collection (Sender identity verified or active participant)
+      match /notifications/{notificationId} {
+        allow read, update, delete: if isOwner(userId);
+        allow create: if isSignedIn() && (
+          isOwner(userId) ||
+          isVerificationAdmin() ||
+          request.resource.data.get('senderId', '') == request.auth.uid ||
+          request.resource.data.get('callerId', '') == request.auth.uid ||
+          (
+            request.resource.data.get('type', '') == 'faceoff' &&
+            request.resource.data.get('faceOffBattleId', '') is string &&
+            exists(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.faceOffBattleId)) &&
+            (
+              request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.faceOffBattleId)).data.participantIds ||
+              request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.faceOffBattleId)).data.judgeIds
+            )
+          )
+        );
+      }
+
+      // Saved Profiles Nested Collection
+      match /savedProfiles/{savedId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // Blocked Users Nested Collection (Only owner or the specific blocked user can inspect)
+      match /blockedUsers/{blockedId} {
+        allow read: if isOwner(userId) || (isSignedIn() && request.auth.uid == blockedId);
+        allow write: if isOwner(userId);
+      }
+
+      // Availability Nested Collection
+      match /availability/{availId} {
+        allow read: if isSignedIn();
+        allow write: if isOwner(userId);
+      }
+
+      // Security & Private Nested Collections (Owner only; verification admin can read private metadata if needed)
+      match /private/{docId} {
+        allow read: if isOwner(userId) || isVerificationAdmin();
+        allow write: if isOwner(userId);
+      }
+
+      match /security/{secId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /loginHistory/{historyId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /activeDevices/{deviceId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /trustedDevices/{deviceId} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+
+    // 2. Profiles Collection (Extra profile details, links, etc.)
+    match /profiles/{profileId} {
+      allow read: if isSignedIn();
+      allow write: if isOwner(profileId);
+    }
+
+    // 3. Skills Collection (Platform skill catalog)
+    match /skills/{skillId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && (
+        request.resource.data.get('creatorId', '') == request.auth.uid ||
+        request.resource.data.get('userId', '') == request.auth.uid
+      );
+      allow update: if isSignedIn() && resource != null && (
+        resource.data.get('creatorId', '') == request.auth.uid ||
+        resource.data.get('userId', '') == request.auth.uid
+      ) &&
+        request.resource.data.get('creatorId', '') == resource.data.get('creatorId', '') &&
+        request.resource.data.get('userId', '') == resource.data.get('userId', '');
+      allow delete: if isSignedIn() && resource != null && (
+        resource.data.get('creatorId', '') == request.auth.uid ||
+        resource.data.get('userId', '') == request.auth.uid
+      );
+    }
+
+    // 4. UserSkills Collection
+    match /userSkills/{userSkillId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.get('userId', '') == request.auth.uid;
+      allow update: if isSignedIn() &&
+        resource != null &&
+        resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('userId', '') == resource.data.get('userId', '');
+      allow delete: if isSignedIn() && resource != null && resource.data.get('userId', '') == request.auth.uid;
+    }
+
+    // 5. ChatRooms (chats) Collection (Strictly participant-scoped)
+    match /chats/{chatId} {
+      allow get: if isValidId(chatId) && isSignedIn() && (
+        (resource == null && isCanonicalChatOwner(chatId)) ||
+        (resource != null && resource.data.participantIds is list && request.auth.uid in resource.data.participantIds)
+      );
+      allow list: if isSignedIn() &&
+        resource.data.participantIds is list &&
+        request.auth.uid in resource.data.participantIds;
+      allow create: if isValidId(chatId) &&
+        isSignedIn() &&
+        request.resource.data.participantIds is list &&
+        request.resource.data.participantIds.size() == 2 &&
+        request.resource.data.participantIds[0] is string &&
+        request.resource.data.participantIds[1] is string &&
+        request.resource.data.participantIds[0] != request.resource.data.participantIds[1] &&
+        request.auth.uid in request.resource.data.participantIds;
+      allow update: if isValidId(chatId) &&
+        isSignedIn() &&
+        resource != null &&
+        resource.data.participantIds is list &&
+        request.auth.uid in resource.data.participantIds &&
+        request.resource.data.participantIds == resource.data.participantIds &&
+        (!('lastMessage' in request.resource.data) || !(request.resource.data.lastMessage is string) || request.resource.data.lastMessage.size() <= 4000);
+      allow delete: if isValidId(chatId) &&
+        isSignedIn() &&
+        resource != null &&
+        resource.data.participantIds is list &&
+        request.auth.uid in resource.data.participantIds;
+
+      // Messages Nested Collection
+      match /messages/{messageId} {
+        allow read: if isChatDocParticipant('chats', chatId) || isChatDocParticipant('conversations', chatId);
+        allow create: if (isChatDocParticipant('chats', chatId) || isChatDocParticipant('conversations', chatId)) &&
+          request.resource.data.senderId == request.auth.uid &&
+          (!('text' in request.resource.data) || !(request.resource.data.text is string) || request.resource.data.text.size() <= 10000);
+        allow update: if (isChatDocParticipant('chats', chatId) || isChatDocParticipant('conversations', chatId)) &&
+          request.resource.data.senderId == resource.data.senderId && (
+            resource.data.senderId == request.auth.uid ||
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'isRead', 'status', 'readAt', 'reactions', 'deletedFor', 'seenBy', 'deliveredTo'
+            ])
+          );
+        allow delete: if (isChatDocParticipant('chats', chatId) || isChatDocParticipant('conversations', chatId)) &&
+          resource.data.senderId == request.auth.uid;
+      }
+    }
+
+    // 5b. conversations (Symmetrical real-time messaging engine — strictly participant-scoped)
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isSignedIn() && (
+        (resource == null && isCanonicalChatOwner(conversationId)) ||
+        (resource != null && resource.data.participantIds is list && request.auth.uid in resource.data.participantIds)
+      );
+      allow list: if isSignedIn() &&
+        resource.data.participantIds is list &&
+        request.auth.uid in resource.data.participantIds;
+      allow create: if isValidId(conversationId) &&
+        isSignedIn() &&
+        request.resource.data.participantIds is list &&
+        request.resource.data.participantIds.size() == 2 &&
+        request.resource.data.participantIds[0] is string &&
+        request.resource.data.participantIds[1] is string &&
+        request.resource.data.participantIds[0] != request.resource.data.participantIds[1] &&
+        request.auth.uid in request.resource.data.participantIds;
+      allow update: if isValidId(conversationId) &&
+        isSignedIn() &&
+        resource != null &&
+        resource.data.participantIds is list &&
+        request.auth.uid in resource.data.participantIds &&
+        request.resource.data.participantIds == resource.data.participantIds &&
+        (!('lastMessage' in request.resource.data) || !(request.resource.data.lastMessage is string) || request.resource.data.lastMessage.size() <= 4000);
+      allow delete: if isValidId(conversationId) &&
+        isSignedIn() &&
+        resource != null &&
+        resource.data.participantIds is list &&
+        request.auth.uid in resource.data.participantIds;
+
+      // Messages Nested Collection
+      match /messages/{messageId} {
+        allow read: if isChatDocParticipant('conversations', conversationId) || isChatDocParticipant('chats', conversationId);
+        allow create: if (isChatDocParticipant('conversations', conversationId) || isChatDocParticipant('chats', conversationId)) &&
+          request.resource.data.senderId == request.auth.uid &&
+          (!('text' in request.resource.data) || !(request.resource.data.text is string) || request.resource.data.text.size() <= 10000);
+        allow update: if (isChatDocParticipant('conversations', conversationId) || isChatDocParticipant('chats', conversationId)) &&
+          request.resource.data.senderId == resource.data.senderId && (
+            resource.data.senderId == request.auth.uid ||
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'isRead', 'status', 'readAt', 'reactions', 'deletedFor', 'seenBy', 'deliveredTo'
+            ])
+          );
+        allow delete: if (isChatDocParticipant('conversations', conversationId) || isChatDocParticipant('chats', conversationId)) &&
+          resource.data.senderId == request.auth.uid;
+      }
+    }
+
+    // 5c. conversationMembers Collection (Strictly verified against parent chat/conversation participantIds)
+    match /conversationMembers/{memberId} {
+      allow get: if isValidId(memberId) && isSignedIn() && resource != null && (
+        resource.data.get('userId', '') == request.auth.uid ||
+        isChatDocParticipant('conversations', resource.data.get('conversationId', '')) ||
+        isChatDocParticipant('chats', resource.data.get('conversationId', ''))
+      );
+      allow list: if isSignedIn() && resource.data.get('userId', '') == request.auth.uid;
+      allow create: if isValidId(memberId) &&
+        isSignedIn() &&
+        request.resource.data.conversationId is string &&
+        isValidId(request.resource.data.conversationId) &&
+        request.resource.data.userId is string &&
+        memberId == (request.resource.data.conversationId + '_' + request.resource.data.userId) &&
+        (
+          (
+            isChatDocParticipant('conversations', request.resource.data.conversationId) &&
+            request.resource.data.userId in get(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)).data.participantIds
+          ) || (
+            isChatDocParticipant('chats', request.resource.data.conversationId) &&
+            request.resource.data.userId in get(/databases/$(database)/documents/chats/$(request.resource.data.conversationId)).data.participantIds
+          )
+        );
+      allow update: if isValidId(memberId) &&
+        isSignedIn() &&
+        resource != null &&
+        resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('userId', '') == resource.data.get('userId', '') &&
+        request.resource.data.get('conversationId', '') == resource.data.get('conversationId', '');
+      allow delete: if isValidId(memberId) &&
+        isSignedIn() &&
+        resource != null &&
+        resource.data.get('userId', '') == request.auth.uid;
+    }
+
+    // 5d. typingStatus Collection (Strictly scoped to verified participants of the conversation/chat)
+    match /typingStatus/{conversationId} {
+      allow read, write: if isValidId(conversationId) && isSignedIn() && (
+        isChatDocParticipant('conversations', conversationId) ||
+        isChatDocParticipant('chats', conversationId)
+      );
+    }
+
+    // 5e. readReceipts Collection
+    match /readReceipts/{receiptId} {
+      allow read: if isSignedIn() &&
+        resource != null &&
+        resource.data.get('userId', '') == request.auth.uid;
+      allow create: if isSignedIn() &&
+        request.resource.data.get('userId', '') == request.auth.uid;
+      allow update: if isSignedIn() &&
+        resource != null &&
+        resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('userId', '') == resource.data.get('userId', '');
+      allow delete: if isSignedIn() &&
+        resource != null &&
+        resource.data.get('userId', '') == request.auth.uid;
+    }
+
+    // 5f. userPresence Collection (Only the user can write their own presence)
+    match /userPresence/{userId} {
+      allow read: if isSignedIn();
+      allow write: if isOwner(userId);
+    }
+
+    // 6. Bookings & Sessions Collections
+    match /bookings/{bookingId} {
+      allow read: if isSignedIn() && resource != null && (
+        resource.data.get('learnerId', '') == request.auth.uid ||
+        resource.data.get('teacherId', '') == request.auth.uid ||
+        resource.data.get('userId', '') == request.auth.uid ||
+        resource.data.get('participantIds', []).hasAny([request.auth.uid])
+      );
+      allow create: if isSignedIn() &&
+        request.resource.data.get('completionRewardsAwarded', false) == false && (
+          request.resource.data.get('learnerId', '') == request.auth.uid ||
+          request.resource.data.get('teacherId', '') == request.auth.uid ||
+          request.resource.data.get('userId', '') == request.auth.uid ||
+          request.resource.data.get('participantIds', []).hasAny([request.auth.uid])
+        );
+      allow update: if isSignedIn() && resource != null && (
+        resource.data.get('learnerId', '') == request.auth.uid ||
+        resource.data.get('teacherId', '') == request.auth.uid ||
+        resource.data.get('userId', '') == request.auth.uid ||
+        resource.data.get('participantIds', []).hasAny([request.auth.uid])
+      ) &&
+        request.resource.data.get('teacherId', '') == resource.data.get('teacherId', '') &&
+        request.resource.data.get('learnerId', '') == resource.data.get('learnerId', '') &&
+        request.resource.data.get('createdBy', '') == resource.data.get('createdBy', '') &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['completionRewardsAwarded']);
+      allow delete: if isSignedIn() && resource != null && (
+        resource.data.get('learnerId', '') == request.auth.uid ||
+        resource.data.get('teacherId', '') == request.auth.uid ||
+        resource.data.get('userId', '') == request.auth.uid ||
+        resource.data.get('participantIds', []).hasAny([request.auth.uid])
+      );
+    }
+
+    // Sessions Collection (Restricted strictly to actual session participants)
+    match /sessions/{sessionId} {
+      allow read: if isSignedIn() && resource != null && (
+        resource.data.teacherId == request.auth.uid ||
+        resource.data.learnerId == request.auth.uid ||
+        resource.data.get('participantIds', []).hasAny([request.auth.uid]) ||
+        resource.data.get('createdBy', '') == request.auth.uid
+      );
+      allow create: if isSignedIn() &&
+        request.resource.data.get('completionRewardsAwarded', false) == false && (
+          request.resource.data.teacherId == request.auth.uid ||
+          request.resource.data.learnerId == request.auth.uid ||
+          request.resource.data.get('participantIds', []).hasAny([request.auth.uid]) ||
+          request.resource.data.get('createdBy', '') == request.auth.uid
+        );
+      allow update: if isSignedIn() && resource != null && (
+        resource.data.teacherId == request.auth.uid ||
+        resource.data.learnerId == request.auth.uid ||
+        resource.data.get('participantIds', []).hasAny([request.auth.uid]) ||
+        resource.data.get('createdBy', '') == request.auth.uid
+      ) &&
+        request.resource.data.get('teacherId', '') == resource.data.get('teacherId', '') &&
+        request.resource.data.get('learnerId', '') == resource.data.get('learnerId', '') &&
+        request.resource.data.get('createdBy', '') == resource.data.get('createdBy', '') &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['completionRewardsAwarded']);
+      allow delete: if isSignedIn() && resource != null && (
+        resource.data.teacherId == request.auth.uid ||
+        resource.data.learnerId == request.auth.uid ||
+        resource.data.get('createdBy', '') == request.auth.uid
+      );
+    }
+
+    // 7. Reviews Collection (Immutable Verified Feedback Ledger)
+    match /reviews/{reviewId} {
+      allow read: if isSignedIn();
+      allow create: if isValidId(reviewId) &&
+        isSignedIn() &&
+        request.auth.uid == request.resource.data.reviewerId &&
+        request.resource.data.revieweeId is string &&
+        request.resource.data.revieweeId.size() > 0 &&
+        request.resource.data.revieweeId != request.auth.uid &&
+        request.resource.data.rating is number &&
+        request.resource.data.rating >= 1 &&
+        request.resource.data.rating <= 5;
+      allow update, delete: if false;
+    }
+
+    // 7b. Server-Authoritative Reward Ledger (Server Admin SDK writes only)
+    match /rewardLedger/{entryId} {
+      allow read: if isValidId(entryId) && isSignedIn() && (
+        isVerificationAdmin() ||
+        resource.data.get('teacherId', '') == request.auth.uid ||
+        resource.data.get('learnerId', '') == request.auth.uid ||
+        resource.data.get('reviewerId', '') == request.auth.uid ||
+        resource.data.get('revieweeId', '') == request.auth.uid
+      );
+      allow write: if false;
+    }
+
+    // 8. Reports Collection (Confidential Whistleblower Reporting)
+    match /reports/{reportId} {
+      allow create: if isSignedIn() && request.resource.data.reporterId == request.auth.uid;
+      allow read, update, delete: if false;
+    }
+
+    // 9. Countries Collection (Read-only catalog for signed-in users)
+    match /countries/{countryId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // 10. Languages Collection (Read-only catalog for signed-in users)
+    match /languages/{langId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // 11. LoginLogs Collection (Immutable Audit Logs)
+    match /loginLogs/{logId} {
+      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow read, update, delete: if false;
+    }
+
+    // 12. Calls & Signaling (Strictly authenticated caller/receiver participants only)
+    match /calls/{callId} {
+      allow get: if isSignedIn() && (
+        resource == null ||
+        isCallParticipantData(resource.data)
+      );
+      allow list: if isSignedIn() && isCallParticipantData(resource.data);
+      allow create: if isValidId(callId) &&
+        isSignedIn() &&
+        request.resource.data.id == callId &&
+        request.resource.data.callerId == request.auth.uid &&
+        request.resource.data.receiverId is string &&
+        request.resource.data.receiverId.size() > 0 &&
+        request.resource.data.receiverId != request.auth.uid &&
+        request.resource.data.status in ['calling', 'ringing'] &&
+        (!('answer' in request.resource.data) || request.resource.data.answer == null) &&
+        (!('offer' in request.resource.data) || request.resource.data.offer == null || (
+          request.resource.data.offer is map &&
+          request.resource.data.offer.sdp is string &&
+          request.resource.data.offer.sdp.size() <= 32768
+        ));
+      allow update: if isValidId(callId) &&
+        resource != null &&
+        isCallParticipantData(resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.callerId == resource.data.callerId &&
+        request.resource.data.receiverId == resource.data.receiverId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'offer', 'answer', 'acceptedAt', 'connectedAt',
+          'endedAt', 'endReason', 'endedBy', 'durationSeconds', 'callDuration',
+          'iceRestartAt', 'iceRestartRequestedAt', 'isScreenSharing',
+          'screenSharingUid', 'screenSharingName', 'screenSharingUpdatedAt',
+          'latestReaction', 'raisedHand', 'laserPointer', 'updatedAt'
+        ]) &&
+        isValidCallStatusTransition(resource.data.status, request.resource.data.status) &&
+        (!('offer' in request.resource.data) || request.resource.data.offer == null || (
+          request.resource.data.offer is map &&
+          request.resource.data.offer.sdp is string &&
+          request.resource.data.offer.sdp.size() <= 32768
+        )) &&
+        (!('answer' in request.resource.data) || request.resource.data.answer == null || (
+          request.resource.data.answer is map &&
+          request.resource.data.answer.sdp is string &&
+          request.resource.data.answer.sdp.size() <= 32768
+        ));
+      allow delete: if false;
+
+      // WebRTC ICE Candidate Subcollections (callerCandidates / calleeCandidates / receiverCandidates)
+      match /{subcollection}/{candId} {
+        allow read: if isSignedIn() &&
+          subcollection in ['callerCandidates', 'calleeCandidates', 'receiverCandidates'] &&
+          exists(/databases/$(database)/documents/calls/$(callId)) &&
+          isCallParticipantData(get(/databases/$(database)/documents/calls/$(callId)).data);
+        allow create: if isSignedIn() &&
+          subcollection in ['callerCandidates', 'calleeCandidates', 'receiverCandidates'] &&
+          exists(/databases/$(database)/documents/calls/$(callId)) &&
+          isCallParticipantData(get(/databases/$(database)/documents/calls/$(callId)).data) &&
+          !isTerminalCallStatus(get(/databases/$(database)/documents/calls/$(callId)).data.status) &&
+          request.resource.data.candidate is string &&
+          request.resource.data.candidate.size() > 0 &&
+          request.resource.data.candidate.size() <= 4096;
+        allow update, delete: if false;
+      }
+    }
+
+    // 13. Call History (Restricted strictly to participants)
+    match /callHistory/{historyId} {
+      allow read: if isSignedIn() && resource != null && (
+        resource.data.callerId == request.auth.uid ||
+        resource.data.receiverId == request.auth.uid ||
+        resource.data.userId == request.auth.uid
+      );
+      allow create: if isSignedIn() && (
+        request.resource.data.callerId == request.auth.uid ||
+        request.resource.data.receiverId == request.auth.uid ||
+        request.resource.data.userId == request.auth.uid
+      );
+      allow update: if isSignedIn() && resource != null && (
+        resource.data.callerId == request.auth.uid ||
+        resource.data.receiverId == request.auth.uid ||
+        resource.data.userId == request.auth.uid
+      ) &&
+        request.resource.data.get('callerId', '') == resource.data.get('callerId', '') &&
+        request.resource.data.get('receiverId', '') == resource.data.get('receiverId', '') &&
+        request.resource.data.get('userId', '') == resource.data.get('userId', '');
+      allow delete: if isSignedIn() && resource != null && (
+        resource.data.callerId == request.auth.uid ||
+        resource.data.receiverId == request.auth.uid ||
+        resource.data.userId == request.auth.uid
+      );
+    }
+
+    // 14. Verification Requests (Encrypted dossiers — Strictly Owner get/submit, Admin review/list)
+    match /verificationRequests/{requestId} {
+      allow get: if isValidId(requestId) && (isOwner(requestId) || isVerificationAdmin());
+      allow list: if isVerificationAdmin();
+      allow create: if isValidId(requestId) &&
+        isOwner(requestId) &&
+        request.auth.token.email_verified == true &&
+        isValidVerificationRequest(request.resource.data, requestId) &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.submittedAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        !('reviewedBy' in request.resource.data) &&
+        !('reviewedAt' in request.resource.data) &&
+        !('assignedTier' in request.resource.data) &&
+        !('badgeLabel' in request.resource.data);
+      allow update: if (
+        isValidId(requestId) &&
+        isOwner(requestId) &&
+        request.auth.token.email_verified == true &&
+        isValidVerificationRequest(request.resource.data, requestId) &&
+        request.resource.data.userId == resource.data.userId &&
+        resource.data.status != 'approved' &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.submittedAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'userId',
+          'status',
+          'category',
+          'domain',
+          'applicantName',
+          'applicantUsername',
+          'swapsSnapshot',
+          'ratingSnapshot',
+          'encryptionAlg',
+          'keyVersion',
+          'payloadHash',
+          'encryptedEnvelope',
+          'submittedAt',
+          'submittedAtMs',
+          'updatedAt',
+          'rejectionReason'
+        ])
+      ) || (
+        isValidId(requestId) &&
+        isVerificationAdmin() &&
+        isValidVerificationRequest(request.resource.data, requestId) &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.reviewedAt == request.time &&
+        request.resource.data.reviewedBy == 'zaidnafees8321@gmail.com' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status',
+          'assignedTier',
+          'badgeLabel',
+          'rejectionReason',
+          'reviewedAt',
+          'reviewedBy',
+          'updatedAt'
+        ])
+      );
+      allow delete: if isValidId(requestId) && isVerificationAdmin();
+    }
+
+    // 15. Skill Battles Helpers & Collections
+    function isBattleAdmin() {
+      return isVerificationAdmin();
+    }
+
+    function isNotBattleSuspended() {
+      return !exists(/databases/$(database)/documents/battleSuspensions/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/battleSuspensions/$(request.auth.uid)).data.active != true;
+    }
+
+    function isBattleParticipantOrJudge(battleData) {
+      return isSignedIn() && (
+        battleData.creatorId == request.auth.uid ||
+        battleData.opponentId == request.auth.uid ||
+        (battleData.participantIds is list && request.auth.uid in battleData.participantIds) ||
+        (battleData.judgeIds is list && request.auth.uid in battleData.judgeIds)
+      );
+    }
+
+    // 15A. Battles
+    match /battles/{battleId} {
+      allow read: if isSignedIn() && (
+        resource.data.visibility == 'public' ||
+        isBattleParticipantOrJudge(resource.data) ||
+        isBattleAdmin()
+      );
+      allow create: if isValidId(battleId) &&
+        isSignedIn() &&
+        isNotBattleSuspended() &&
+        request.resource.data.id == battleId &&
+        request.resource.data.creatorId == request.auth.uid &&
+        request.resource.data.get('opponentId', null) != request.auth.uid &&
+        request.resource.data.status in ['open', 'pending_invite'] &&
+        request.resource.data.participantIds is list &&
+        request.auth.uid in request.resource.data.participantIds &&
+        request.resource.data.get('featured', false) == false &&
+        request.resource.data.get('viewerCount', 0) == 0 &&
+        request.resource.data.get('applauseCount', 0) == 0 &&
+        request.resource.data.get('audienceVotesA', 0) == 0 &&
+        request.resource.data.get('audienceVotesB', 0) == 0 &&
+        !('winnerId' in request.resource.data) &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() >= 3 &&
+        request.resource.data.title.size() <= 140 &&
+        request.resource.data.durationMinutes is number &&
+        request.resource.data.durationMinutes >= 1 &&
+        request.resource.data.durationMinutes <= 180;
+      allow update: if isValidId(battleId) && isSignedIn() && (
+        isBattleAdmin() ||
+        // Invited opponent accepts or declines direct battle invite
+        (
+          resource.data.opponentId == request.auth.uid &&
+          resource.data.status == 'pending_invite' &&
+          request.resource.data.status in ['upcoming', 'cancelled'] &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'inviteStatus', 'cancelReason', 'updatedAtMs'
+          ])
+        ) ||
+        // Creator cancels unfinished battle before completion
+        (
+          resource.data.creatorId == request.auth.uid &&
+          resource.data.status in ['pending_invite', 'open', 'upcoming'] &&
+          request.resource.data.status == 'cancelled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'cancelReason', 'updatedAtMs'
+          ])
+        ) ||
+        // Creator/opponent updates their own live arena media/ready state
+        (
+          resource.data.status in ['open', 'pending_invite', 'upcoming', 'live', 'judging'] && (
+            (
+              resource.data.creatorId == request.auth.uid &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['competitorA', 'updatedAtMs'])
+            ) || (
+              resource.data.opponentId == request.auth.uid &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['competitorB', 'updatedAtMs'])
+            )
+          )
+        ) ||
+        // Competitors start battle live or move to judging
+        (
+          resource.data.opponentId != null &&
+          resource.data.status in ['upcoming', 'live'] &&
+          (
+            resource.data.creatorId == request.auth.uid ||
+            resource.data.opponentId == request.auth.uid
+          ) &&
+          request.resource.data.status in ['live', 'judging'] &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'startedAtMs', 'endedAtMs', 'updatedAtMs'
+          ])
+        ) ||
+        // Assigned judge moves live battle to judging
+        (
+          resource.data.opponentId != null &&
+          resource.data.status in ['upcoming', 'live'] &&
+          resource.data.judgeIds is list &&
+          request.auth.uid in resource.data.judgeIds &&
+          request.resource.data.status == 'judging' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'endedAtMs', 'updatedAtMs'
+          ])
+        ) ||
+        // Host assigns up to 3 non-competitor judges before battle ends
+        (
+          resource.data.creatorId == request.auth.uid &&
+          resource.data.status in ['open', 'pending_invite', 'upcoming', 'live', 'judging'] &&
+          request.resource.data.judgeIds is list &&
+          request.resource.data.judgeIds.size() <= 3 &&
+          !(resource.data.creatorId in request.resource.data.judgeIds) &&
+          (resource.data.opponentId == null || !(resource.data.opponentId in request.resource.data.judgeIds)) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'judges', 'judgeIds', 'updatedAtMs'
+          ])
+        ) ||
+        // Assigned judge marks scorecard submission state
+        (
+          resource.data.status in ['upcoming', 'live', 'judging'] &&
+          resource.data.judgeIds is list &&
+          request.auth.uid in resource.data.judgeIds &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'judges', 'updatedAtMs'
+          ])
+        ) ||
+        // Participant or assigned judge finalizes/surrenders battle atomically with battleResults/{battleId}
+        (
+          isBattleParticipantOrJudge(resource.data) &&
+          resource.data.opponentId != null &&
+          resource.data.status in ['upcoming', 'live', 'judging'] &&
+          request.resource.data.status == 'completed' &&
+          !exists(/databases/$(database)/documents/battleResults/$(battleId)) &&
+          existsAfter(/databases/$(database)/documents/battleResults/$(battleId)) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'endedAtMs', 'winnerId', 'winnerName', 'isDraw',
+            'finalScoreA', 'finalScoreB', 'endReason', 'surrenderedByUid',
+            'surrenderedByName', 'updatedAtMs'
+          ])
+        ) ||
+        // Open battle challenger join
+        (
+          resource.data.mode == 'open' &&
+          resource.data.status == 'open' &&
+          resource.data.opponentId == null &&
+          resource.data.creatorId != request.auth.uid &&
+          isNotBattleSuspended() &&
+          request.resource.data.opponentId == request.auth.uid &&
+          request.resource.data.status == 'upcoming' &&
+          request.resource.data.participantIds is list &&
+          request.resource.data.participantIds.size() == 2 &&
+          resource.data.creatorId in request.resource.data.participantIds &&
+          request.auth.uid in request.resource.data.participantIds &&
+          existsAfter(/databases/$(database)/documents/battleParticipants/$(battleId + '_' + request.auth.uid)) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'opponentId', 'opponentName', 'opponentUsername', 'opponentPhoto',
+            'opponentVerified', 'inviteStatus', 'participantIds', 'competitorB',
+            'status', 'updatedAtMs'
+          ])
+        ) ||
+        // Spectators / authorized participants updating live engagement counters cleanly
+        (
+          (resource.data.visibility == 'public' || isBattleParticipantOrJudge(resource.data)) && (
+            // Single-vote atomic increment backed by battleVotes/{battleId}_{uid}
+            (
+              resource.data.visibility == 'public' &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'audienceVotesA', 'audienceVotesB', 'updatedAtMs'
+              ]) &&
+              resource.data.allowAudienceVoting == true &&
+              resource.data.status in ['live', 'judging'] &&
+              isNotBattleSuspended() &&
+              !exists(/databases/$(database)/documents/battleVotes/$(battleId + '_' + request.auth.uid)) &&
+              existsAfter(/databases/$(database)/documents/battleVotes/$(battleId + '_' + request.auth.uid)) &&
+              (
+                (
+                  request.resource.data.get('audienceVotesA', 0) == resource.data.get('audienceVotesA', 0) + 1 &&
+                  request.resource.data.get('audienceVotesB', 0) == resource.data.get('audienceVotesB', 0)
+                ) || (
+                  request.resource.data.get('audienceVotesB', 0) == resource.data.get('audienceVotesB', 0) + 1 &&
+                  request.resource.data.get('audienceVotesA', 0) == resource.data.get('audienceVotesA', 0)
+                )
+              )
+            ) ||
+            // Spectator join/leave count +/- 1 strictly bound to atomic battleViewers/{battleId}_{uid} transition
+            (
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewerCount']) &&
+              request.resource.data.viewerCount is int &&
+              request.resource.data.viewerCount >= 0 &&
+              (
+                (
+                  resource.data.status in ['upcoming', 'live', 'judging'] &&
+                  isNotBattleSuspended() &&
+                  request.resource.data.viewerCount == resource.data.get('viewerCount', 0) + 1 &&
+                  !exists(/databases/$(database)/documents/battleViewers/$(battleId + '_' + request.auth.uid)) &&
+                  existsAfter(/databases/$(database)/documents/battleViewers/$(battleId + '_' + request.auth.uid))
+                ) || (
+                  request.resource.data.viewerCount == resource.data.get('viewerCount', 0) - 1 &&
+                  exists(/databases/$(database)/documents/battleViewers/$(battleId + '_' + request.auth.uid)) &&
+                  !existsAfter(/databases/$(database)/documents/battleViewers/$(battleId + '_' + request.auth.uid))
+                )
+              )
+            ) ||
+            // Applause +1 strictly limited to live/judging active viewers or participants with server-time cooldown via battleApplause
+            (
+              resource.data.status in ['live', 'judging'] &&
+              isNotBattleSuspended() &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['applauseCount', 'updatedAtMs']) &&
+              request.resource.data.applauseCount is int &&
+              request.resource.data.applauseCount == resource.data.get('applauseCount', 0) + 1 &&
+              (
+                exists(/databases/$(database)/documents/battleViewers/$(battleId + '_' + request.auth.uid)) ||
+                isBattleParticipantOrJudge(resource.data)
+              ) &&
+              getAfter(/databases/$(database)/documents/battleApplause/$(battleId + '_' + request.auth.uid)).data.lastApplauseAt == request.time
+            )
+          )
+        )
+      );
+      allow delete: if isBattleAdmin() || (
+        isSignedIn() &&
+        resource.data.creatorId == request.auth.uid &&
+        resource.data.status in ['pending_invite', 'open', 'cancelled']
+      );
+    }
+
+    // 15B. Battle Participants
+    match /battleParticipants/{participantId} {
+      allow read: if isSignedIn();
+      allow create: if isValidId(participantId) && isSignedIn() && (
+        isBattleAdmin() || (
+          isNotBattleSuspended() &&
+          request.resource.data.battleId is string &&
+          isValidId(request.resource.data.battleId) &&
+          request.resource.data.userId is string &&
+          participantId == (request.resource.data.battleId + '_' + request.resource.data.userId) &&
+          request.resource.data.userId == request.auth.uid &&
+          existsAfter(/databases/$(database)/documents/battles/$(request.resource.data.battleId)) &&
+          request.auth.uid in getAfter(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.participantIds
+        )
+      );
+      allow update: if isValidId(participantId) && isSignedIn() && resource != null && (
+        isBattleAdmin() || (
+          resource.data.userId == request.auth.uid &&
+          request.resource.data.userId == resource.data.userId &&
+          request.resource.data.battleId == resource.data.battleId
+        )
+      );
+      allow delete: if isBattleAdmin();
+    }
+
+    // 15C. Battle Viewers
+    match /battleViewers/{viewerId} {
+      allow get: if isValidId(viewerId) && isSignedIn() && (
+        resource == null ||
+        resource.data.userId == request.auth.uid ||
+        isBattleAdmin() ||
+        get(/databases/$(database)/documents/battles/$(resource.data.battleId)).data.visibility == 'public' ||
+        isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(resource.data.battleId)).data)
+      );
+      allow list: if isBattleAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(viewerId) &&
+        isSignedIn() &&
+        isNotBattleSuspended() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.battleId is string &&
+        isValidId(request.resource.data.battleId) &&
+        viewerId == (request.resource.data.battleId + '_' + request.auth.uid) &&
+        !exists(/databases/$(database)/documents/battleViewers/$(viewerId)) &&
+        exists(/databases/$(database)/documents/battles/$(request.resource.data.battleId)) &&
+        get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.status in ['upcoming', 'live', 'judging'] &&
+        (
+          get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.visibility == 'public' ||
+          isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data)
+        );
+      allow update: if isValidId(viewerId) &&
+        isSignedIn() &&
+        isNotBattleSuspended() &&
+        resource != null &&
+        resource.data.userId == request.auth.uid &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.battleId == resource.data.battleId;
+      allow delete: if isValidId(viewerId) && isSignedIn() && resource != null && (
+        resource.data.userId == request.auth.uid ||
+        isBattleAdmin()
+      );
+    }
+
+    // 15C-2. Battle Applause Rate-Limit Ledger (Enforces server-clock cooldown on applauseCount increments)
+    match /battleApplause/{applauseId} {
+      allow get: if isValidId(applauseId) && isSignedIn() && (
+        resource == null ||
+        resource.data.userId == request.auth.uid ||
+        isBattleAdmin()
+      );
+      allow list: if isBattleAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(applauseId) &&
+        isSignedIn() &&
+        isNotBattleSuspended() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.battleId is string &&
+        isValidId(request.resource.data.battleId) &&
+        applauseId == (request.resource.data.battleId + '_' + request.auth.uid) &&
+        request.resource.data.lastApplauseAt == request.time &&
+        request.resource.data.count == 1 &&
+        exists(/databases/$(database)/documents/battles/$(request.resource.data.battleId)) &&
+        get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.status in ['live', 'judging'] &&
+        (
+          exists(/databases/$(database)/documents/battleViewers/$(request.resource.data.battleId + '_' + request.auth.uid)) ||
+          isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data)
+        ) &&
+        getAfter(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.applauseCount ==
+          get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.get('applauseCount', 0) + 1;
+      allow update: if isValidId(applauseId) &&
+        isSignedIn() &&
+        isNotBattleSuspended() &&
+        resource != null &&
+        resource.data.userId == request.auth.uid &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.battleId == resource.data.battleId &&
+        request.resource.data.lastApplauseAt == request.time &&
+        request.time >= resource.data.lastApplauseAt + duration.value(2, 's') &&
+        request.resource.data.count == resource.data.get('count', 0) + 1 &&
+        get(/databases/$(database)/documents/battles/$(resource.data.battleId)).data.status in ['live', 'judging'] &&
+        (
+          exists(/databases/$(database)/documents/battleViewers/$(resource.data.battleId + '_' + request.auth.uid)) ||
+          isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(resource.data.battleId)).data)
+        ) &&
+        getAfter(/databases/$(database)/documents/battles/$(resource.data.battleId)).data.applauseCount ==
+          get(/databases/$(database)/documents/battles/$(resource.data.battleId)).data.get('applauseCount', 0) + 1;
+      allow delete: if isBattleAdmin();
+    }
+
+    // 15D. Battle Votes (Strict 1 vote per user per battle)
+    match /battleVotes/{voteId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+        isNotBattleSuspended() &&
+        request.resource.data.voterId == request.auth.uid &&
+        voteId == (request.resource.data.battleId + '_' + request.auth.uid) &&
+        !exists(/databases/$(database)/documents/battleVotes/$(voteId)) &&
+        exists(/databases/$(database)/documents/battles/$(request.resource.data.battleId)) &&
+        get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.allowAudienceVoting == true &&
+        get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.status in ['live', 'judging'];
+      allow update, delete: if isBattleAdmin();
+    }
+
+    // 15E. Verified Battle Judges
+    match /battleJudges/{judgeId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isBattleAdmin();
+    }
+
+    // 15F. Judge Applications
+    match /battleJudgeApplications/{applicationId} {
+      allow get: if isValidId(applicationId) && (isOwner(applicationId) || isBattleAdmin());
+      allow list: if isBattleAdmin();
+      allow create: if isValidId(applicationId) &&
+        isOwner(applicationId) &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'pending';
+      allow update: if (
+        isValidId(applicationId) &&
+        isOwner(applicationId) &&
+        resource.data.status != 'approved' &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.userId == request.auth.uid
+      ) || isBattleAdmin();
+      allow delete: if isBattleAdmin();
+    }
+
+    // 15G. Battle Scores (Assigned Judge or Admin only, immutable once locked)
+    match /battleScores/{scoreId} {
+      allow read: if isSignedIn();
+      allow create: if isValidId(scoreId) && isSignedIn() && (
+        isBattleAdmin() ||
+        (
+          request.resource.data.judgeId == request.auth.uid &&
+          scoreId == (request.resource.data.battleId + '_' + request.auth.uid) &&
+          exists(/databases/$(database)/documents/battles/$(request.resource.data.battleId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.judgeIds
+        )
+      );
+      allow update: if isBattleAdmin() || (
+        isSignedIn() &&
+        resource.data.judgeId == request.auth.uid &&
+        resource.data.locked != true
+      );
+      allow delete: if isBattleAdmin();
+    }
+
+    // 15H. Battle Results (Atomic write-once unless overridden by Admin)
+    match /battleResults/{resultId} {
+      allow read: if isSignedIn();
+      allow create: if isValidId(resultId) &&
+        resultId == request.resource.data.battleId &&
+        !exists(/databases/$(database)/documents/battleResults/$(resultId)) &&
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/battles/$(resultId)) && (
+          isBattleAdmin() || (
+            get(/databases/$(database)/documents/battles/$(resultId)).data.opponentId != null &&
+            get(/databases/$(database)/documents/battles/$(resultId)).data.status in ['upcoming', 'live', 'judging'] &&
+            request.resource.data.creatorId == get(/databases/$(database)/documents/battles/$(resultId)).data.creatorId &&
+            request.resource.data.opponentId == get(/databases/$(database)/documents/battles/$(resultId)).data.opponentId &&
+            isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(resultId)).data)
+          )
+        );
+      allow update, delete: if isBattleAdmin();
+    }
+
+    // 15I. Battle Reports & Disputes
+    match /battleReports/{reportId} {
+      allow create: if isSignedIn() &&
+        request.resource.data.reporterId == request.auth.uid &&
+        request.resource.data.status == 'open';
+      allow read: if isBattleAdmin() || (isSignedIn() && resource.data.reporterId == request.auth.uid);
+      allow update, delete: if isBattleAdmin();
+    }
+
+    // 15J. Battle Rewards (Atomic write-once bound to battleResults finalization)
+    match /battleRewards/{rewardId} {
+      allow read: if isSignedIn();
+      allow create: if isValidId(rewardId) &&
+        !exists(/databases/$(database)/documents/battleRewards/$(rewardId)) &&
+        isSignedIn() && (
+          isBattleAdmin() || (
+            request.resource.data.battleId is string &&
+            isValidId(request.resource.data.battleId) &&
+            request.resource.data.userId is string &&
+            rewardId == (request.resource.data.battleId + '_' + request.resource.data.userId) &&
+            exists(/databases/$(database)/documents/battles/$(request.resource.data.battleId)) &&
+            !exists(/databases/$(database)/documents/battleResults/$(request.resource.data.battleId)) &&
+            existsAfter(/databases/$(database)/documents/battleResults/$(request.resource.data.battleId)) &&
+            request.resource.data.userId in get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.participantIds &&
+            request.resource.data.xpEarned is number &&
+            request.resource.data.xpEarned >= 0 &&
+            request.resource.data.xpEarned <= 500 &&
+            isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data)
+          )
+        );
+      allow update, delete: if isBattleAdmin();
+    }
+
+    // 15K. Battle Arena Live Comments
+    match /battleComments/{commentId} {
+      allow read: if isSignedIn() && (
+        isBattleAdmin() ||
+        get(/databases/$(database)/documents/battles/$(resource.data.battleId)).data.visibility == 'public' ||
+        isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(resource.data.battleId)).data)
+      );
+      allow create: if isValidId(commentId) &&
+        isSignedIn() &&
+        isNotBattleSuspended() &&
+        request.resource.data.authorId == request.auth.uid &&
+        request.resource.data.battleId is string &&
+        isValidId(request.resource.data.battleId) &&
+        exists(/databases/$(database)/documents/battles/$(request.resource.data.battleId)) &&
+        get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.status in ['upcoming', 'live', 'judging', 'completed'] &&
+        (
+          get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data.visibility == 'public' ||
+          isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(request.resource.data.battleId)).data)
+        ) &&
+        request.resource.data.text is string &&
+        request.resource.data.text.size() >= 1 &&
+        request.resource.data.text.size() <= 500;
+      allow delete: if isBattleAdmin() || (isSignedIn() && resource.data.authorId == request.auth.uid);
+    }
+
+    // 15L. Competitive Battle Profiles (XP, W/L, Badges, Judge Status mirror — protected against self-XP/judge escalation)
+    match /battleProfiles/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isValidId(userId) && isSignedIn() && (
+        isBattleAdmin() ||
+        (
+          isOwner(userId) &&
+          request.resource.data.uid == userId &&
+          request.resource.data.get('battleXp', 0) == 0 &&
+          request.resource.data.get('totalBattles', 0) == 0 &&
+          request.resource.data.get('wins', 0) == 0 &&
+          request.resource.data.get('losses', 0) == 0 &&
+          request.resource.data.get('draws', 0) == 0 &&
+          request.resource.data.get('isVerifiedJudge', false) == false &&
+          request.resource.data.get('suspendedFromBattles', false) == false
+        ) || (
+          request.resource.data.uid == userId &&
+          request.resource.data.lastBattleId is string &&
+          isValidId(request.resource.data.lastBattleId) &&
+          exists(/databases/$(database)/documents/battles/$(request.resource.data.lastBattleId)) &&
+          !exists(/databases/$(database)/documents/battleResults/$(request.resource.data.lastBattleId)) &&
+          existsAfter(/databases/$(database)/documents/battleResults/$(request.resource.data.lastBattleId)) &&
+          existsAfter(/databases/$(database)/documents/battleRewards/$(request.resource.data.lastBattleId + '_' + userId)) &&
+          get(/databases/$(database)/documents/battles/$(request.resource.data.lastBattleId)).data.status in ['upcoming', 'live', 'judging'] &&
+          isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(request.resource.data.lastBattleId)).data) &&
+          userId in get(/databases/$(database)/documents/battles/$(request.resource.data.lastBattleId)).data.participantIds &&
+          request.resource.data.get('isVerifiedJudge', false) == false &&
+          request.resource.data.get('suspendedFromBattles', false) == false &&
+          request.resource.data.battleXp is number &&
+          request.resource.data.battleXp >= 0 &&
+          request.resource.data.battleXp <= 500 &&
+          request.resource.data.totalBattles == 1
+        )
+      );
+      allow update: if isValidId(userId) && isSignedIn() && resource != null && (
+        isBattleAdmin() ||
+        (
+          isOwner(userId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'uid', 'battleXp', 'totalBattles', 'wins', 'losses', 'draws',
+            'winRate', 'currentStreak', 'bestStreak', 'badges', 'recentBattles',
+            'lastBattleId', 'isVerifiedJudge', 'suspendedFromBattles',
+            'suspensionReason', 'topCategories'
+          ])
+        ) || (
+          request.resource.data.uid == userId &&
+          request.resource.data.lastBattleId is string &&
+          isValidId(request.resource.data.lastBattleId) &&
+          request.resource.data.lastBattleId != resource.data.get('lastBattleId', '') &&
+          exists(/databases/$(database)/documents/battles/$(request.resource.data.lastBattleId)) &&
+          !exists(/databases/$(database)/documents/battleResults/$(request.resource.data.lastBattleId)) &&
+          existsAfter(/databases/$(database)/documents/battleResults/$(request.resource.data.lastBattleId)) &&
+          existsAfter(/databases/$(database)/documents/battleRewards/$(request.resource.data.lastBattleId + '_' + userId)) &&
+          get(/databases/$(database)/documents/battles/$(request.resource.data.lastBattleId)).data.status in ['upcoming', 'live', 'judging'] &&
+          isBattleParticipantOrJudge(get(/databases/$(database)/documents/battles/$(request.resource.data.lastBattleId)).data) &&
+          userId in get(/databases/$(database)/documents/battles/$(request.resource.data.lastBattleId)).data.participantIds &&
+          request.resource.data.get('isVerifiedJudge', false) == resource.data.get('isVerifiedJudge', false) &&
+          request.resource.data.get('suspendedFromBattles', false) == resource.data.get('suspendedFromBattles', false) &&
+          request.resource.data.battleXp is number &&
+          request.resource.data.battleXp >= resource.data.get('battleXp', 0) &&
+          request.resource.data.battleXp <= resource.data.get('battleXp', 0) + 500 &&
+          request.resource.data.totalBattles == resource.data.get('totalBattles', 0) + 1
+        )
+      );
+      allow delete: if isBattleAdmin();
+    }
+
+    // 15M. Battle Settings (Categories & Reward Rules)
+    match /battleSettings/{settingId} {
+      allow read: if isSignedIn();
+      allow write: if isBattleAdmin();
+    }
+
+    // 15N. Battle Suspensions
+    match /battleSuspensions/{userId} {
+      allow read: if isOwner(userId) || isBattleAdmin();
+      allow write: if isBattleAdmin();
+    }
+
+    // 15O. Skill Face-Off (Atomic Transactional 1v1 Project Competitions)
+    function isValidFaceOffBattleCreate(data, battleId) {
+      return data.keys().hasAll([
+          'id',
+          'creatorId',
+          'participantIds',
+          'skillName',
+          'challengeTitle',
+          'description',
+          'difficulty',
+          'submissionFormat',
+          'battleMode',
+          'judgingMode',
+          'status',
+          'isPublic',
+          'submittedUserIds',
+          'votesCountA',
+          'votesCountB',
+          'totalVotes',
+          'judgeIds',
+          'judgeSubmittedIds',
+          'createdAtMs',
+          'updatedAtMs',
+          'submissionDeadlineMs'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'creatorId',
+          'creatorName',
+          'creatorUsername',
+          'creatorPhoto',
+          'creatorVerified',
+          'opponentId',
+          'opponentName',
+          'opponentUsername',
+          'opponentPhoto',
+          'opponentVerified',
+          'participantIds',
+          'skillName',
+          'skillNameLower',
+          'challengeTitle',
+          'challengeTitleLower',
+          'description',
+          'difficulty',
+          'submissionFormat',
+          'referenceImageUrl',
+          'battleMode',
+          'judgingMode',
+          'status',
+          'isPublic',
+          'submittedUserIds',
+          'thumbnailA',
+          'thumbnailB',
+          'votesCountA',
+          'votesCountB',
+          'totalVotes',
+          'judgeIds',
+          'judgeSubmittedIds',
+          'createdAtMs',
+          'updatedAtMs',
+          'submissionDeadlineMs',
+          'votingStartedAtMs',
+          'votingEndsAtMs',
+          'winnerId',
+          'finalScores',
+          'xpAwardedAtMs'
+        ]) &&
+        data.id == battleId &&
+        data.creatorId == request.auth.uid &&
+        data.isPublic == false &&
+        data.difficulty in ['Beginner', 'Intermediate', 'Advanced'] &&
+        data.submissionFormat in ['image', 'text', 'link'] &&
+        data.battleMode in ['direct', 'open'] &&
+        data.judgingMode in ['community_only', 'community_plus_judges'] &&
+        data.skillName is string && data.skillName.size() >= 2 && data.skillName.size() <= 60 &&
+        data.challengeTitle is string && data.challengeTitle.size() >= 3 && data.challengeTitle.size() <= 120 &&
+        data.description is string && data.description.size() >= 5 && data.description.size() <= 1500 &&
+        data.participantIds is list && data.participantIds.size() >= 1 && data.participantIds.size() <= 2 &&
+        data.participantIds[0] == request.auth.uid &&
+        data.submittedUserIds is list && data.submittedUserIds.size() == 0 &&
+        data.judgeIds is list && data.judgeIds.size() == 0 &&
+        data.judgeSubmittedIds is list && data.judgeSubmittedIds.size() == 0 &&
+        data.votesCountA == 0 && data.votesCountB == 0 && data.totalVotes == 0 &&
+        data.createdAtMs is int && data.updatedAtMs is int && data.submissionDeadlineMs is int &&
+        (
+          (data.battleMode == 'open' && data.status == 'open' && data.opponentId == null && data.participantIds.size() == 1) ||
+          (data.battleMode == 'direct' && data.status == 'pending_invite' && data.opponentId is string && data.opponentId != request.auth.uid && data.participantIds.size() == 2 && data.participantIds[1] == data.opponentId)
+        );
+    }
+
+    match /faceOffBattles/{battleId} {
+      allow read: if isSignedIn() && (
+        resource.data.isPublic == true ||
+        resource.data.status == 'open' ||
+        request.auth.uid in resource.data.participantIds ||
+        request.auth.uid in resource.data.judgeIds ||
+        isVerificationAdmin()
+      );
+
+      allow create: if isValidId(battleId) &&
+        isSignedIn() &&
+        isValidFaceOffBattleCreate(request.resource.data, battleId);
+
+      allow update: if isValidId(battleId) && isSignedIn() && (
+        // Creator cancels before active submissions
+        (
+          resource.data.creatorId == request.auth.uid &&
+          resource.data.status in ['pending_invite', 'open'] &&
+          request.resource.data.status == 'cancelled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAtMs'])
+        ) ||
+        // Invited opponent accepts or declines direct challenge
+        (
+          resource.data.battleMode == 'direct' &&
+          resource.data.status == 'pending_invite' &&
+          resource.data.opponentId == request.auth.uid &&
+          request.resource.data.status in ['submitting', 'declined'] &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAtMs'])
+        ) ||
+        // Any signed-in challenger joins an open battle (max 2 competitors)
+        (
+          resource.data.battleMode == 'open' &&
+          resource.data.status == 'open' &&
+          resource.data.opponentId == null &&
+          resource.data.creatorId != request.auth.uid &&
+          request.resource.data.opponentId == request.auth.uid &&
+          request.resource.data.status == 'submitting' &&
+          request.resource.data.participantIds is list &&
+          request.resource.data.participantIds.size() == 2 &&
+          request.resource.data.participantIds[0] == resource.data.creatorId &&
+          request.resource.data.participantIds[1] == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'opponentId', 'opponentName', 'opponentUsername', 'opponentPhoto',
+            'opponentVerified', 'participantIds', 'status', 'updatedAtMs'
+          ])
+        ) ||
+        // Competitor uploads project + separate thumbnail (and launches 24h voting when both submit)
+        (
+          resource.data.status == 'submitting' &&
+          resource.data.isPublic == false &&
+          (request.auth.uid == resource.data.creatorId || request.auth.uid == resource.data.opponentId) &&
+          request.resource.data.status in ['submitting', 'voting'] &&
+          request.resource.data.submittedUserIds is list &&
+          request.resource.data.submittedUserIds.size() >= 1 &&
+          request.resource.data.submittedUserIds.size() <= 2 &&
+          request.resource.data.submittedUserIds.hasAll(resource.data.submittedUserIds) &&
+          request.auth.uid in request.resource.data.submittedUserIds &&
+          existsAfter(/databases/$(database)/documents/faceOffBattles/$(battleId)/submissions/$(request.auth.uid)) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'submittedUserIds', 'thumbnailA', 'thumbnailB', 'status',
+            'isPublic', 'votingStartedAtMs', 'votingEndsAtMs', 'updatedAtMs'
+          ])
+        ) ||
+        // Non-competitor casts 1 atomic vote during 24h voting window
+        (
+          resource.data.status == 'voting' &&
+          resource.data.isPublic == true &&
+          request.auth.uid != resource.data.creatorId &&
+          request.auth.uid != resource.data.opponentId &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'votesCountA', 'votesCountB', 'totalVotes', 'updatedAtMs'
+          ]) &&
+          request.resource.data.totalVotes == resource.data.totalVotes + 1 &&
+          (
+            (request.resource.data.votesCountA == resource.data.votesCountA + 1 && request.resource.data.votesCountB == resource.data.votesCountB) ||
+            (request.resource.data.votesCountB == resource.data.votesCountB + 1 && request.resource.data.votesCountA == resource.data.votesCountA)
+          ) &&
+          !exists(/databases/$(database)/documents/faceOffBattles/$(battleId)/votes/$(request.auth.uid)) &&
+          existsAfter(/databases/$(database)/documents/faceOffBattles/$(battleId)/votes/$(request.auth.uid))
+        ) ||
+        // Verified Admin assigns up to 3 expert judges
+        (
+          isVerificationAdmin() &&
+          resource.data.judgingMode == 'community_plus_judges' &&
+          resource.data.status != 'completed' &&
+          request.resource.data.judgeIds is list &&
+          request.resource.data.judgeIds.size() <= 3 &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['judgeIds', 'updatedAtMs'])
+        ) ||
+        // Assigned judge records score completion
+        (
+          resource.data.judgingMode == 'community_plus_judges' &&
+          resource.data.status in ['voting', 'judging'] &&
+          resource.data.judgeIds is list &&
+          request.auth.uid in resource.data.judgeIds &&
+          request.resource.data.judgeSubmittedIds is list &&
+          request.resource.data.judgeSubmittedIds.size() <= 3 &&
+          request.resource.data.judgeSubmittedIds.hasAll(resource.data.judgeSubmittedIds) &&
+          request.auth.uid in request.resource.data.judgeSubmittedIds &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['judgeSubmittedIds', 'updatedAtMs'])
+        ) ||
+        // Finalize ended battle into judging or completed (participants, assigned judges, or admin only)
+        (
+          (
+            request.auth.uid in resource.data.participantIds ||
+            request.auth.uid in resource.data.judgeIds ||
+            isVerificationAdmin()
+          ) &&
+          resource.data.status in ['voting', 'judging'] &&
+          request.resource.data.status in ['judging', 'completed'] &&
+          (
+            request.resource.data.status != 'completed' ||
+            request.resource.data.winnerId in [resource.data.creatorId, resource.data.opponentId, 'draw']
+          ) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'winnerId', 'finalScores', 'xpAwardedAtMs', 'updatedAtMs'
+          ])
+        )
+      );
+
+      allow delete: if isValidId(battleId) && isVerificationAdmin();
+
+      match /submissions/{userId} {
+        allow read: if isSignedIn() && (
+          request.auth.uid == userId ||
+          isVerificationAdmin() ||
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.isPublic == true ||
+          request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.judgeIds
+        );
+
+        allow create: if isValidId(battleId) &&
+          isValidId(userId) &&
+          isOwner(userId) &&
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.status == 'submitting' &&
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.isPublic == false &&
+          (
+            get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.creatorId == request.auth.uid ||
+            get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.opponentId == request.auth.uid
+          ) &&
+          request.resource.data.userId == request.auth.uid &&
+          request.resource.data.battleId == battleId &&
+          request.resource.data.thumbnailUrl is string &&
+          request.resource.data.thumbnailUrl.size() > 0 &&
+          request.resource.data.projectTitle is string &&
+          request.resource.data.projectTitle.size() >= 2 &&
+          request.resource.data.projectTitle.size() <= 120;
+
+        allow update: if isValidId(battleId) && isValidId(userId) && (
+          (
+            isOwner(userId) &&
+            resource.data.locked != true &&
+            get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.status == 'submitting' &&
+            get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.isPublic == false &&
+            request.resource.data.userId == request.auth.uid &&
+            request.resource.data.battleId == battleId &&
+            request.resource.data.thumbnailUrl is string &&
+            request.resource.data.thumbnailUrl.size() > 0 &&
+            request.resource.data.projectTitle is string &&
+            request.resource.data.projectTitle.size() >= 2 &&
+            request.resource.data.projectTitle.size() <= 120
+          ) ||
+          (
+            isSignedIn() &&
+            request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.participantIds &&
+            get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.status == 'submitting' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locked', 'updatedAtMs']) &&
+            request.resource.data.locked == true
+          )
+        );
+
+        allow delete: if isVerificationAdmin();
+      }
+
+      match /votes/{userId} {
+        allow read: if isOwner(userId) || isVerificationAdmin();
+        allow create: if isValidId(battleId) &&
+          isValidId(userId) &&
+          isOwner(userId) &&
+          !exists(/databases/$(database)/documents/faceOffBattles/$(battleId)/votes/$(userId)) &&
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.status == 'voting' &&
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.isPublic == true &&
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.creatorId != request.auth.uid &&
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.opponentId != request.auth.uid &&
+          request.resource.data.voterId == request.auth.uid &&
+          (
+            request.resource.data.selectedCompetitorId == get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.creatorId ||
+            request.resource.data.selectedCompetitorId == get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.opponentId
+          );
+        allow update, delete: if false;
+      }
+
+      match /judgeAssignments/{judgeId} {
+        allow read: if isSignedIn() && (
+          request.auth.uid == judgeId ||
+          isVerificationAdmin() ||
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.isPublic == true ||
+          request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.participantIds
+        );
+        allow create, delete: if isValidId(battleId) && isValidId(judgeId) && isVerificationAdmin();
+        allow update: if isValidId(battleId) && isValidId(judgeId) && (
+          isVerificationAdmin() ||
+          (
+            isOwner(judgeId) &&
+            request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.judgeIds &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['scored']) &&
+            request.resource.data.scored == true
+          )
+        );
+      }
+
+      match /judgeScores/{judgeId} {
+        allow read: if isSignedIn() && (
+          request.auth.uid == judgeId ||
+          isVerificationAdmin() ||
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.isPublic == true ||
+          request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.participantIds
+        );
+        allow create: if isValidId(battleId) &&
+          isValidId(judgeId) &&
+          isOwner(judgeId) &&
+          !exists(/databases/$(database)/documents/faceOffBattles/$(battleId)/judgeScores/$(judgeId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.judgeIds &&
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.status in ['voting', 'judging'] &&
+          request.resource.data.judgeId == request.auth.uid &&
+          request.resource.data.scoreA is number && request.resource.data.scoreA >= 0 && request.resource.data.scoreA <= 10 &&
+          request.resource.data.scoreB is number && request.resource.data.scoreB >= 0 && request.resource.data.scoreB <= 10;
+        allow update, delete: if false;
+      }
+    }
+
+    match /faceOffProfiles/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isValidId(userId) &&
+        isSignedIn() &&
+        request.resource.data.uid == userId &&
+        request.resource.data.xp is int && (
+          isVerificationAdmin() ||
+          (
+            isOwner(userId) &&
+            request.resource.data.xp == 0 &&
+            request.resource.data.get('totalBattles', 0) == 0 &&
+            request.resource.data.get('wins', 0) == 0 &&
+            request.resource.data.get('losses', 0) == 0 &&
+            request.resource.data.get('draws', 0) == 0
+          ) || (
+            request.resource.data.xp >= 10 &&
+            request.resource.data.xp <= 45 &&
+            request.resource.data.get('totalBattles', 0) == 1 &&
+            request.resource.data.get('wins', 0) is int &&
+            request.resource.data.get('losses', 0) is int &&
+            request.resource.data.get('draws', 0) is int &&
+            request.resource.data.get('wins', 0) + request.resource.data.get('losses', 0) + request.resource.data.get('draws', 0) == 1 &&
+            request.resource.data.lastBattleId is string &&
+            isValidId(request.resource.data.lastBattleId) &&
+            !exists(/databases/$(database)/documents/faceOffProfiles/$(userId)/xpLedger/$(request.resource.data.lastBattleId)) &&
+            existsAfter(/databases/$(database)/documents/faceOffProfiles/$(userId)/xpLedger/$(request.resource.data.lastBattleId)) &&
+            exists(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)) &&
+            get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)).data.status in ['voting', 'judging'] &&
+            userId in get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)).data.participantIds &&
+            (
+              request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)).data.participantIds ||
+              request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)).data.judgeIds
+            )
+          )
+        );
+      allow update: if isValidId(userId) &&
+        isSignedIn() &&
+        resource != null &&
+        request.resource.data.uid == userId &&
+        request.resource.data.xp is int && (
+          isVerificationAdmin() || (
+            request.resource.data.lastBattleId is string &&
+            isValidId(request.resource.data.lastBattleId) &&
+            request.resource.data.lastBattleId != resource.data.get('lastBattleId', '') &&
+            !exists(/databases/$(database)/documents/faceOffProfiles/$(userId)/xpLedger/$(request.resource.data.lastBattleId)) &&
+            existsAfter(/databases/$(database)/documents/faceOffProfiles/$(userId)/xpLedger/$(request.resource.data.lastBattleId)) &&
+            exists(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)) &&
+            get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)).data.status in ['voting', 'judging'] &&
+            userId in get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)).data.participantIds &&
+            (
+              request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)).data.participantIds ||
+              request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(request.resource.data.lastBattleId)).data.judgeIds
+            ) &&
+            request.resource.data.xp >= resource.data.get('xp', 0) + 10 &&
+            request.resource.data.xp <= resource.data.get('xp', 0) + 45 &&
+            request.resource.data.get('totalBattles', 0) == resource.data.get('totalBattles', 0) + 1 &&
+            request.resource.data.get('wins', 0) is int &&
+            request.resource.data.get('losses', 0) is int &&
+            request.resource.data.get('draws', 0) is int &&
+            request.resource.data.get('wins', 0) + request.resource.data.get('losses', 0) + request.resource.data.get('draws', 0) == request.resource.data.get('totalBattles', 0)
+          )
+        );
+      allow delete: if isVerificationAdmin();
+
+      match /xpLedger/{battleId} {
+        allow read: if isOwner(userId) || isVerificationAdmin();
+        allow create: if isValidId(userId) &&
+          isValidId(battleId) &&
+          isSignedIn() &&
+          !exists(/databases/$(database)/documents/faceOffProfiles/$(userId)/xpLedger/$(battleId)) &&
+          exists(/databases/$(database)/documents/faceOffBattles/$(battleId)) &&
+          get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.status in ['voting', 'judging'] &&
+          userId in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.participantIds &&
+          (
+            isVerificationAdmin() ||
+            request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.participantIds ||
+            request.auth.uid in get(/databases/$(database)/documents/faceOffBattles/$(battleId)).data.judgeIds
+          ) &&
+          request.resource.data.battleId == battleId &&
+          request.resource.data.uid == userId &&
+          request.resource.data.xpDelta is int &&
+          request.resource.data.xpDelta >= 10 &&
+          request.resource.data.xpDelta <= 45;
+        allow update, delete: if false;
+      }
+    }
+
+    // 16. Global Catch-all Default-Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

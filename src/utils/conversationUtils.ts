@@ -1,0 +1,646 @@
+import { 
+  collection, 
+  doc, 
+  getDoc, 
+  getDocs, 
+  setDoc, 
+  query, 
+  where,
+  type Firestore
+} from "firebase/firestore";
+import { db, legacyDefaultDb } from "../firebase";
+import { Chat, ChatDbSource, ChatSourceRef } from "../types";
+
+export const getFirestoreForChatSource = (sourceDb?: ChatDbSource): Firestore => {
+  if (sourceDb === "legacyDefault" && legacyDefaultDb && legacyDefaultDb !== db) {
+    return legacyDefaultDb;
+  }
+  return db;
+};
+
+export const isPlaceholderConversationPreview = (text?: string | null): boolean => {
+  const t = typeof text === "string" ? text.trim().toLowerCase() : "";
+  return !t || t === "conversation initiated" || t === "started a conversation";
+};
+
+export const normalizeLegacyChatDoc = (
+  rawData: any,
+  docId: string,
+  opts: { isLegacyCollection: boolean; dbSource: ChatDbSource },
+  currentUid?: string
+): Chat | null => {
+  if (!docId || !rawData || typeof rawData !== "object") return null;
+
+  const rawParticipants = Array.isArray(rawData.participantIds)
+    ? rawData.participantIds
+    : Array.isArray(rawData.participants)
+    ? rawData.participants
+    : Array.isArray(rawData.members)
+    ? rawData.members
+    : Array.isArray(rawData.userIds)
+    ? rawData.userIds
+    : [];
+
+  let participantIds: string[] = Array.from(
+    new Set(
+      rawParticipants
+        .filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0)
+        .map((id: string) => id.trim())
+    )
+  );
+
+  if (participantIds.length < 2 && docId.includes("_")) {
+    const rawParts = docId
+      .replace(/^chat_/, "")
+      .split("_")
+      .map((p) => p.trim())
+      .filter(
+        (p) =>
+          p.length > 0 &&
+          p !== "direct" &&
+          p !== "chat" &&
+          p !== "legacy" &&
+          p !== "conv" &&
+          p !== "call" &&
+          p !== "sess"
+      );
+    if (rawParts.length === 2 && rawParts[0] !== rawParts[1]) {
+      participantIds = rawParts;
+    }
+  }
+
+  if (currentUid) {
+    const cleanUid = currentUid.trim();
+    const isParticipant =
+      participantIds.includes(cleanUid) ||
+      rawData.requestedBy === cleanUid ||
+      rawData.requestedTo === cleanUid;
+    if (!isParticipant) return null;
+  }
+
+  const coll: "conversations" | "chats" = opts.isLegacyCollection ? "chats" : "conversations";
+
+  return {
+    ...rawData,
+    id: docId,
+    participantIds,
+    isLegacy: opts.isLegacyCollection,
+    sourceDb: opts.dbSource,
+    sourceCollection: coll,
+    mergedChatIds: Array.isArray(rawData.mergedChatIds) && rawData.mergedChatIds.length > 0
+      ? rawData.mergedChatIds
+      : [docId],
+    mergedSources: [{ id: docId, collection: coll, dbSource: opts.dbSource }],
+  } as Chat;
+};
+
+export const getTimestampMs = (timeVal: any): number => {
+  if (!timeVal) return 0;
+  if (typeof timeVal === "number") return timeVal > 1e11 ? timeVal : timeVal * 1000;
+  if (typeof timeVal.toMillis === "function") return timeVal.toMillis();
+  if (timeVal.seconds !== undefined) return timeVal.seconds * 1000 + (timeVal.nanoseconds || 0) / 1e6;
+  if (timeVal instanceof Date) return timeVal.getTime();
+  if (typeof timeVal === "string") {
+    const parsed = Date.parse(timeVal);
+    return isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+};
+
+export const getTimestampSeconds = (timeVal: any): number => {
+  return getTimestampMs(timeVal) / 1000;
+};
+
+/**
+ * Returns the deterministic canonical identity for a 1:1 conversation between two Firebase UIDs.
+ * Example: ['uidA', 'uidB'].sort().join('_') -> "uidA_uidB"
+ * Order of arguments does NOT matter: (A, B) and (B, A) produce the exact same key.
+ */
+export const getCanonicalParticipantKey = (uid1: string, uid2: string): string => {
+  if (!uid1 || !uid2) return "";
+  const clean1 = uid1.trim();
+  const clean2 = uid2.trim();
+  if (!clean1 || !clean2 || clean1 === clean2) return "";
+  return [clean1, clean2].sort().join("_");
+};
+
+/**
+ * Derives the unique participant pair key from any Chat document.
+ */
+export const getParticipantKeyFromChat = (
+  chat: { participantIds?: string[]; id?: string; otherUserId?: string } | null | undefined,
+  currentUserId?: string
+): string => {
+  if (!chat) return "";
+  if (Array.isArray(chat.participantIds)) {
+    const valid = chat.participantIds
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      .map((id) => id.trim());
+    if (valid.length >= 2) {
+      return [...valid].sort().join("_");
+    }
+    if (valid.length === 1 && currentUserId && valid[0] !== currentUserId.trim()) {
+      return [valid[0], currentUserId.trim()].sort().join("_");
+    }
+  }
+
+  if (chat.id && chat.id.includes("_")) {
+    const parts = chat.id.split("_").map((p) => p.trim()).filter(Boolean);
+    if (parts.length === 2) {
+      return parts.sort().join("_");
+    }
+  }
+
+  if (chat.otherUserId && currentUserId && chat.otherUserId !== currentUserId) {
+    return [chat.otherUserId.trim(), currentUserId.trim()].sort().join("_");
+  }
+
+  return chat.id || "";
+};
+
+/**
+ * Accurately extracts the OTHER participant ID from a chat.
+ * Never returns the current user's UID.
+ */
+export const getOtherParticipantId = (
+  chat: { participantIds?: string[]; otherUserId?: string; requestedBy?: string; requestedTo?: string; id?: string } | null | undefined,
+  currentUserId: string
+): string | null => {
+  if (!chat || !currentUserId) return null;
+  const cleanCurrent = currentUserId.trim();
+
+  if (Array.isArray(chat.participantIds)) {
+    const other = chat.participantIds.find((id) => id && id.trim() !== cleanCurrent);
+    if (other) return other.trim();
+  }
+
+  if (chat.otherUserId && chat.otherUserId.trim() !== cleanCurrent) {
+    return chat.otherUserId.trim();
+  }
+
+  const chatAny = chat as any;
+  if (chatAny.requestedBy && chatAny.requestedBy.trim() !== cleanCurrent) {
+    return chatAny.requestedBy.trim();
+  }
+  if (chatAny.requestedTo && chatAny.requestedTo.trim() !== cleanCurrent) {
+    return chatAny.requestedTo.trim();
+  }
+
+  if (chat.id && chat.id.includes("_")) {
+    const rawParts = chat.id.split("_").map((p) => p.trim()).filter(Boolean);
+    const parts = rawParts.filter(
+      (p) => p !== "direct" && p !== "chat" && p !== "legacy" && p !== "conv" && p !== "call" && p !== "sess"
+    );
+    const other = parts.find((p) => p !== cleanCurrent);
+    if (other) return other;
+  }
+
+  return null;
+};
+
+/**
+ * Consolidates multiple Firestore conversation documents for the exact same pair of Firebase UIDs
+ * into a single unified logical conversation row in memory.
+ * - Chooses the document with the newest lastMessage / message history as primary.
+ * - Retains all merged doc IDs so messages from duplicate documents are never lost.
+ * - Combines unread counts and preference flags.
+ */
+export const consolidateConversations = (rawChats: Chat[], currentUserId?: string): Chat[] => {
+  if (!rawChats || rawChats.length === 0) return [];
+
+  const groups = new Map<string, Chat[]>();
+
+  for (const c of rawChats) {
+    if (!c || !c.id) continue;
+    const key = getParticipantKeyFromChat(c, currentUserId);
+    if (!key) {
+      const existing = groups.get(c.id) || [];
+      existing.push(c);
+      groups.set(c.id, existing);
+      continue;
+    }
+    const existing = groups.get(key) || [];
+    existing.push(c);
+    groups.set(key, existing);
+  }
+
+  const consolidated: Chat[] = [];
+
+  const extractUnreadMaps = (c: Chat): { unread: Record<string, number>; mentions: Record<string, number> } => {
+    const unread: Record<string, number> = {};
+    const mentions: Record<string, number> = {};
+    if (c.unreadCount) {
+      for (const [uid, count] of Object.entries(c.unreadCount)) {
+        if (typeof count === "number") unread[uid] = count;
+      }
+    }
+    if (c.unreadMentionCount) {
+      for (const [uid, count] of Object.entries(c.unreadMentionCount)) {
+        if (typeof count === "number") mentions[uid] = count;
+      }
+    }
+    // Recover counts written by older clients using setDoc with literal dotted keys ("unreadCount.<uid>")
+    // only if nested map has no entry for that uid or the message is recent (< 5 min)
+    const msgTimeMs = getTimestampMs(c.lastMessageAt || c.lastMessageTime || c.updatedAt || c.createdAt);
+    const isRecentMsg = msgTimeMs > 0 && (Date.now() - msgTimeMs < 5 * 60 * 1000);
+    for (const [rawKey, rawVal] of Object.entries(c as Record<string, any>)) {
+      if (typeof rawVal === "number" && rawVal > 0) {
+        if (rawKey.startsWith("unreadCount.")) {
+          const uid = rawKey.slice("unreadCount.".length);
+          if (uid && (unread[uid] === undefined || isRecentMsg)) {
+            unread[uid] = Math.max(unread[uid] || 0, rawVal);
+          }
+        } else if (rawKey.startsWith("unreadMentionCount.")) {
+          const uid = rawKey.slice("unreadMentionCount.".length);
+          if (uid && (mentions[uid] === undefined || isRecentMsg)) {
+            mentions[uid] = Math.max(mentions[uid] || 0, rawVal);
+          }
+        }
+      }
+    }
+    return { unread, mentions };
+  };
+
+  const buildChatSources = (c: Chat): ChatSourceRef[] => {
+    if (Array.isArray(c.mergedSources) && c.mergedSources.length > 0) {
+      return c.mergedSources;
+    }
+    const coll: "conversations" | "chats" = c.sourceCollection || (c.isLegacy ? "chats" : "conversations");
+    const dbSource: ChatDbSource = c.sourceDb || "primary";
+    const ids = Array.isArray(c.mergedChatIds) && c.mergedChatIds.length > 0 ? c.mergedChatIds : [c.id];
+    return ids.map((id) => ({ id, collection: coll, dbSource }));
+  };
+
+  for (const [key, group] of groups.entries()) {
+    if (group.length === 1) {
+      const single = group[0];
+      const otherId = currentUserId ? getOtherParticipantId(single, currentUserId) : undefined;
+      const { unread, mentions } = extractUnreadMaps(single);
+      const singleColl: "conversations" | "chats" = single.sourceCollection || (single.isLegacy ? "chats" : "conversations");
+      const singleDb: ChatDbSource = single.sourceDb || "primary";
+      const singleSources = buildChatSources(single);
+      consolidated.push({
+        ...single,
+        unreadCount: unread,
+        ...(Object.keys(mentions).length > 0 ? { unreadMentionCount: mentions } : {}),
+        isLegacy: singleColl === "chats",
+        sourceDb: singleDb,
+        sourceCollection: singleColl,
+        mergedChatIds: Array.from(new Set(singleSources.map((s) => s.id))),
+        mergedSources: singleSources,
+        otherUserId: (single as any).otherUserId || otherId || undefined
+      } as Chat);
+      continue;
+    }
+
+    // Multiple documents found for the EXACT same 2 participant UIDs!
+    // Sort group to pick the best primary document:
+    // 1. Real message content over empty / "Conversation initiated" placeholder stubs
+    // 2. Newest timestamp
+    // 3. Non-empty last message
+    // 4. Preferred 'conversations' collection over legacy 'chats'
+    // 5. Preferred primary DB over legacyDefault DB
+    // 6. Preferred canonical ID (uidA_uidB)
+    const sortedGroup = [...group].sort((a, b) => {
+      const hasRealA = !isPlaceholderConversationPreview(a.lastMessage);
+      const hasRealB = !isPlaceholderConversationPreview(b.lastMessage);
+      if (hasRealA !== hasRealB) return hasRealA ? -1 : 1;
+
+      const timeA = getTimestampMs(a.lastMessageAt || a.lastMessageTime || a.updatedAt || a.createdAt);
+      const timeB = getTimestampMs(b.lastMessageAt || b.lastMessageTime || b.updatedAt || b.createdAt);
+      if (timeB !== timeA) return timeB - timeA;
+
+      const hasMsgA = Boolean(a.lastMessage && a.lastMessage.trim().length > 0);
+      const hasMsgB = Boolean(b.lastMessage && b.lastMessage.trim().length > 0);
+      if (hasMsgA !== hasMsgB) return hasMsgA ? -1 : 1;
+
+      if (Boolean(a.isLegacy) !== Boolean(b.isLegacy)) return a.isLegacy ? 1 : -1;
+
+      const dbA = a.sourceDb || "primary";
+      const dbB = b.sourceDb || "primary";
+      if (dbA !== dbB) return dbA === "primary" ? -1 : 1;
+
+      if (a.id === key) return -1;
+      if (b.id === key) return 1;
+      return 0;
+    });
+
+    const primary = sortedGroup[0];
+    const sourceMap = new Map<string, ChatSourceRef>();
+    for (const c of sortedGroup) {
+      for (const src of buildChatSources(c)) {
+        const srcKey = `${src.dbSource}:${src.collection}:${src.id}`;
+        if (!sourceMap.has(srcKey)) {
+          sourceMap.set(srcKey, src);
+        }
+      }
+    }
+    const mergedSources = Array.from(sourceMap.values());
+    const allMergedIds = Array.from(new Set(mergedSources.map((s) => s.id)));
+
+    // Merge unread counts & unread mention counts (including legacy dotted fields)
+    const mergedUnread: Record<string, number> = {};
+    const mergedUnreadMentions: Record<string, number> = {};
+    for (const c of group) {
+      const { unread, mentions } = extractUnreadMaps(c);
+      for (const [uid, count] of Object.entries(unread)) {
+        mergedUnread[uid] = (mergedUnread[uid] || 0) + count;
+      }
+      for (const [uid, count] of Object.entries(mentions)) {
+        mergedUnreadMentions[uid] = (mergedUnreadMentions[uid] || 0) + count;
+      }
+    }
+
+    const mergedPinned = Array.from(new Set(group.flatMap((c) => c.pinnedUsers || [])));
+    const mergedArchived = Array.from(new Set(group.flatMap((c) => c.archivedUsers || [])));
+    const mergedMuted = Array.from(new Set(group.flatMap((c) => c.mutedUsers || [])));
+    const mergedRequestDeletedBy = Array.from(new Set(group.flatMap((c) => c.requestDeletedBy || [])));
+
+    // Choose best lastMessage and timestamps (never overwrite a real message with a placeholder stub)
+    const realDoc = sortedGroup.find((c) => !isPlaceholderConversationPreview(c.lastMessage));
+    const bestLastMessage =
+      (!isPlaceholderConversationPreview(primary.lastMessage) ? primary.lastMessage : realDoc?.lastMessage) ||
+      primary.lastMessage ||
+      group.find((c) => c.lastMessage && c.lastMessage.trim().length > 0)?.lastMessage ||
+      "";
+    const bestSourceDoc = !isPlaceholderConversationPreview(primary.lastMessage) ? primary : (realDoc || primary);
+    const bestLastMessageSenderId = bestSourceDoc.lastMessageSenderId || group.find((c) => c.lastMessageSenderId)?.lastMessageSenderId || "";
+    const bestLastMessageTime = bestSourceDoc.lastMessageTime || bestSourceDoc.lastMessageAt || primary.lastMessageTime || primary.lastMessageAt || new Date();
+    const bestLastMessageAt = bestSourceDoc.lastMessageAt || bestSourceDoc.lastMessageTime || primary.lastMessageAt || primary.lastMessageTime || bestLastMessageTime;
+    const bestUpdatedAt = primary.updatedAt || bestLastMessageAt || new Date();
+    const bestCreatedAt = primary.createdAt || bestLastMessageTime || new Date();
+    const bestHasMention = primary.lastMessageHasMention ?? group.find((c) => c.lastMessageHasMention !== undefined)?.lastMessageHasMention;
+
+    // Preserve Instagram message request fields (prefer accepted if any doc in pair was accepted)
+    const bestRequestStatus =
+      group.find((c) => c.requestStatus === "accepted")?.requestStatus ||
+      primary.requestStatus ||
+      group.find((c) => c.requestStatus)?.requestStatus;
+    const bestRequestedBy = primary.requestedBy || group.find((c) => c.requestedBy)?.requestedBy;
+    const bestRequestedTo = primary.requestedTo || group.find((c) => c.requestedTo)?.requestedTo;
+    const bestIsRequest =
+      bestRequestStatus === "accepted"
+        ? false
+        : primary.isRequest !== undefined
+        ? primary.isRequest
+        : group.find((c) => c.isRequest !== undefined)?.isRequest;
+
+    const otherId = currentUserId ? getOtherParticipantId(primary, currentUserId) : undefined;
+    const primaryCollection: "conversations" | "chats" = primary.sourceCollection || (primary.isLegacy ? "chats" : "conversations");
+    const primaryDb: ChatDbSource = primary.sourceDb || "primary";
+
+    consolidated.push({
+      ...primary,
+      id: primary.id,
+      participantIds: Array.isArray(primary.participantIds) && primary.participantIds.length >= 2 
+        ? primary.participantIds 
+        : key.includes("_") ? key.split("_") : primary.participantIds,
+      lastMessage: bestLastMessage,
+      lastMessageSenderId: bestLastMessageSenderId,
+      lastMessageTime: bestLastMessageTime,
+      lastMessageAt: bestLastMessageAt,
+      updatedAt: bestUpdatedAt,
+      createdAt: bestCreatedAt,
+      unreadCount: mergedUnread,
+      unreadMentionCount: Object.keys(mergedUnreadMentions).length > 0 ? mergedUnreadMentions : undefined,
+      lastMessageHasMention: bestHasMention,
+      pinnedUsers: mergedPinned.length > 0 ? mergedPinned : undefined,
+      archivedUsers: mergedArchived.length > 0 ? mergedArchived : undefined,
+      mutedUsers: mergedMuted.length > 0 ? mergedMuted : undefined,
+      requestStatus: bestRequestStatus,
+      requestedBy: bestRequestedBy,
+      requestedTo: bestRequestedTo,
+      isRequest: bestIsRequest,
+      requestDeletedBy: mergedRequestDeletedBy.length > 0 ? mergedRequestDeletedBy : undefined,
+      mergedChatIds: allMergedIds,
+      mergedSources,
+      isLegacy: primaryCollection === "chats",
+      sourceDb: primaryDb,
+      sourceCollection: primaryCollection,
+      otherUserId: (primary as any).otherUserId || otherId || undefined
+    } as Chat);
+  }
+
+  return consolidated;
+};
+
+// In-memory cache for resolved conversation IDs and in-flight promises to eliminate redundant Firestore queries
+const resolvedConversationCache = new Map<string, { chatId: string; isLegacy: boolean; sourceDb: ChatDbSource }>();
+const inFlightConversationPromises = new Map<string, Promise<{ chatId: string; isNew: boolean; isLegacy: boolean; sourceDb: ChatDbSource }>>();
+
+/**
+ * Retrieves an existing conversation or creates exactly ONE canonical conversation
+ * for the two Firebase UIDs, checking both the primary named Firestore DB and the legacy "(default)" DB
+ * so existing historical conversations are never duplicated.
+ */
+export const getOrCreateConversation = async (
+  currentUserId: string,
+  otherUserId: string,
+  initialLastMessage?: string,
+  requestOptions?: {
+    requestStatus?: "pending" | "accepted" | "declined" | "deleted";
+    requestedBy?: string;
+    requestedTo?: string;
+    isRequest?: boolean;
+  }
+): Promise<{ chatId: string; isNew: boolean; isLegacy: boolean; sourceDb: ChatDbSource }> => {
+  if (!currentUserId || !otherUserId) {
+    throw new Error("Missing participant ID for conversation");
+  }
+
+  const cleanCurrent = currentUserId.trim();
+  const cleanOther = otherUserId.trim();
+
+  if (cleanCurrent === cleanOther) {
+    throw new Error("Cannot create conversation with oneself");
+  }
+
+  const participantIds = [cleanCurrent, cleanOther].sort();
+  const canonicalChatId = participantIds.join("_");
+  const cacheKey = `${cleanCurrent}::${canonicalChatId}`;
+
+  // 0. Check in-memory resolved cache for instant 0ms return
+  const cached = resolvedConversationCache.get(cacheKey);
+  if (cached) {
+    return { chatId: cached.chatId, isNew: false, isLegacy: cached.isLegacy, sourceDb: cached.sourceDb };
+  }
+
+  // Deduplicate in-flight requests for the same conversation
+  if (inFlightConversationPromises.has(cacheKey)) {
+    return inFlightConversationPromises.get(cacheKey)!;
+  }
+
+  const hasLegacyDb = Boolean(legacyDefaultDb && legacyDefaultDb !== db);
+
+  const pickBestMatch = (
+    candidates: Array<{ chatId: string; isLegacy: boolean; sourceDb: ChatDbSource; data: any }>
+  ): { chatId: string; isLegacy: boolean; sourceDb: ChatDbSource } | null => {
+    const valid = candidates.filter((c) => {
+      const pIds = c.data?.participantIds;
+      return !Array.isArray(pIds) || pIds.includes(cleanCurrent);
+    });
+    if (valid.length === 0) return null;
+    valid.sort((a, b) => {
+      const realA = !isPlaceholderConversationPreview(a.data?.lastMessage);
+      const realB = !isPlaceholderConversationPreview(b.data?.lastMessage);
+      if (realA !== realB) return realA ? -1 : 1;
+      const tA = getTimestampMs(a.data?.lastMessageAt || a.data?.lastMessageTime || a.data?.updatedAt || a.data?.createdAt);
+      const tB = getTimestampMs(b.data?.lastMessageAt || b.data?.lastMessageTime || b.data?.updatedAt || b.data?.createdAt);
+      if (tB !== tA) return tB - tA;
+      if (a.sourceDb !== b.sourceDb) return a.sourceDb === "primary" ? -1 : 1;
+      if (a.isLegacy !== b.isLegacy) return a.isLegacy ? 1 : -1;
+      return 0;
+    });
+    const best = valid[0];
+    return { chatId: best.chatId, isLegacy: best.isLegacy, sourceDb: best.sourceDb };
+  };
+
+  const executionPromise = (async () => {
+    // 1. Parallel check for canonical document across primary and legacy "(default)" DBs
+    try {
+      const canonicalReads: Array<Promise<{ chatId: string; isLegacy: boolean; sourceDb: ChatDbSource; snap: any } | null>> = [
+        getDoc(doc(db, "conversations", canonicalChatId))
+          .then((snap) => (snap.exists() ? { chatId: canonicalChatId, isLegacy: false, sourceDb: "primary" as ChatDbSource, snap } : null))
+          .catch(() => null),
+        getDoc(doc(db, "chats", canonicalChatId))
+          .then((snap) => (snap.exists() ? { chatId: canonicalChatId, isLegacy: true, sourceDb: "primary" as ChatDbSource, snap } : null))
+          .catch(() => null),
+      ];
+
+      if (hasLegacyDb && legacyDefaultDb) {
+        canonicalReads.push(
+          getDoc(doc(legacyDefaultDb, "conversations", canonicalChatId))
+            .then((snap) => (snap.exists() ? { chatId: canonicalChatId, isLegacy: false, sourceDb: "legacyDefault" as ChatDbSource, snap } : null))
+            .catch(() => null),
+          getDoc(doc(legacyDefaultDb, "chats", canonicalChatId))
+            .then((snap) => (snap.exists() ? { chatId: canonicalChatId, isLegacy: true, sourceDb: "legacyDefault" as ChatDbSource, snap } : null))
+            .catch(() => null)
+        );
+      }
+
+      const settledCanonical = await Promise.all(canonicalReads);
+      const foundCanonical = settledCanonical
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => ({
+          chatId: item.chatId,
+          isLegacy: item.isLegacy,
+          sourceDb: item.sourceDb,
+          data: item.snap.data(),
+        }));
+
+      const bestCanonical = pickBestMatch(foundCanonical);
+      if (bestCanonical) {
+        resolvedConversationCache.set(cacheKey, bestCanonical);
+        return { ...bestCanonical, isNew: false };
+      }
+    } catch (e) {
+      console.warn("Could not check canonical conversation docs in parallel:", e);
+    }
+
+    // 2. Query participantIds across both DBs & collections if not found by canonical ID
+    try {
+      const queries: Array<Promise<Array<{ chatId: string; isLegacy: boolean; sourceDb: ChatDbSource; data: any }>>> = [
+        getDocs(query(collection(db, "conversations"), where("participantIds", "array-contains", cleanCurrent)))
+          .then((snap) =>
+            snap.docs
+              .filter((d) => Array.isArray(d.data()?.participantIds) && d.data().participantIds.includes(cleanOther))
+              .map((d) => ({ chatId: d.id, isLegacy: false, sourceDb: "primary" as ChatDbSource, data: d.data() }))
+          )
+          .catch(() => []),
+        getDocs(query(collection(db, "chats"), where("participantIds", "array-contains", cleanCurrent)))
+          .then((snap) =>
+            snap.docs
+              .filter((d) => Array.isArray(d.data()?.participantIds) && d.data().participantIds.includes(cleanOther))
+              .map((d) => ({ chatId: d.id, isLegacy: true, sourceDb: "primary" as ChatDbSource, data: d.data() }))
+          )
+          .catch(() => []),
+      ];
+
+      if (hasLegacyDb && legacyDefaultDb) {
+        queries.push(
+          getDocs(query(collection(legacyDefaultDb, "conversations"), where("participantIds", "array-contains", cleanCurrent)))
+            .then((snap) =>
+              snap.docs
+                .filter((d) => Array.isArray(d.data()?.participantIds) && d.data().participantIds.includes(cleanOther))
+                .map((d) => ({ chatId: d.id, isLegacy: false, sourceDb: "legacyDefault" as ChatDbSource, data: d.data() }))
+            )
+            .catch(() => []),
+          getDocs(query(collection(legacyDefaultDb, "chats"), where("participantIds", "array-contains", cleanCurrent)))
+            .then((snap) =>
+              snap.docs
+                .filter((d) => Array.isArray(d.data()?.participantIds) && d.data().participantIds.includes(cleanOther))
+                .map((d) => ({ chatId: d.id, isLegacy: true, sourceDb: "legacyDefault" as ChatDbSource, data: d.data() }))
+            )
+            .catch(() => [])
+        );
+      }
+
+      const queryResults = (await Promise.all(queries)).flat();
+      const bestQueried = pickBestMatch(queryResults);
+      if (bestQueried) {
+        resolvedConversationCache.set(cacheKey, bestQueried);
+        return { ...bestQueried, isNew: false };
+      }
+    } catch (e) {
+      console.warn("Could not query existing conversations by participantIds:", e);
+    }
+
+    // 3. If no conversation exists anywhere, create canonical document and members in parallel in primary DB
+    const now = new Date();
+    const initData: any = {
+      id: canonicalChatId,
+      participantIds,
+      lastMessage: initialLastMessage || "Conversation initiated",
+      lastMessageSenderId: cleanCurrent,
+      lastMessageTime: now,
+      lastMessageAt: now,
+      updatedAt: now,
+      createdAt: now,
+      unreadCount: {
+        [cleanCurrent]: 0,
+        [cleanOther]: 0,
+      },
+    };
+
+    if (requestOptions?.requestStatus) {
+      initData.requestStatus = requestOptions.requestStatus;
+    }
+    if (requestOptions?.requestedBy) {
+      initData.requestedBy = requestOptions.requestedBy;
+    }
+    if (requestOptions?.requestedTo) {
+      initData.requestedTo = requestOptions.requestedTo;
+    }
+    if (requestOptions?.isRequest !== undefined) {
+      initData.isRequest = requestOptions.isRequest;
+    }
+
+    const convRef = doc(db, "conversations", canonicalChatId);
+    await setDoc(convRef, initData);
+
+    await Promise.all(
+      participantIds.map(uid => {
+        const memberId = `${canonicalChatId}_${uid}`;
+        return setDoc(doc(db, "conversationMembers", memberId), {
+          id: memberId,
+          conversationId: canonicalChatId,
+          userId: uid,
+          joinedAt: new Date(),
+        }).catch((e) => console.warn("Could not write conversationMembers normalization:", e));
+      })
+    );
+
+    const createdResult = { chatId: canonicalChatId, isLegacy: false, sourceDb: "primary" as ChatDbSource };
+    resolvedConversationCache.set(cacheKey, createdResult);
+    return { ...createdResult, isNew: true };
+  })();
+
+  inFlightConversationPromises.set(cacheKey, executionPromise);
+
+  try {
+    const result = await executionPromise;
+    return result;
+  } finally {
+    inFlightConversationPromises.delete(cacheKey);
+  }
+};

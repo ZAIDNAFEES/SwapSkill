@@ -1,0 +1,639 @@
+import crypto from "crypto";
+
+export interface AuthenticatedUser {
+  uid: string;
+  email?: string;
+  emailVerified?: boolean;
+}
+
+export const DEFAULT_PROJECT_ID =
+  process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || "swapskill-abbe1";
+
+export const DEFAULT_DATABASE_ID =
+  process.env.FIREBASE_DATABASE_ID ||
+  process.env.VITE_FIREBASE_DATABASE_ID ||
+  "ai-studio-swapskill-db6844d4-4c42-40a1-9e12-e79d9b221238";
+
+export const VERIFICATION_ADMIN_EMAIL = "zaidnafees8321@gmail.com";
+
+// Cache of Google's official Firebase Secure Token X.509 signing certificates
+const GOOGLE_CERTS_URL =
+  "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+let cachedCerts: Record<string, string> = {};
+let certsExpiresAt = 0;
+
+// Short-lived cache of cryptographically verified tokens (never exceeds token exp or 5 mins)
+const verifiedTokenCache = new Map<string, { user: AuthenticatedUser; expiresAt: number }>();
+
+// In-memory sliding window rate limit buckets (bounded to avoid unbounded RAM growth)
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+export function checkRateLimit(key: string, maxRequests: number, windowMs: number): {
+  allowed: boolean;
+  remaining: number;
+  retryAfterSeconds: number;
+} {
+  const now = Date.now();
+  if (rateBuckets.size > 10_000) {
+    for (const [k, v] of rateBuckets.entries()) {
+      if (v.resetAt <= now) rateBuckets.delete(k);
+    }
+  }
+  const existing = rateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true, remaining: maxRequests - 1, retryAfterSeconds: 0 };
+  }
+  if (existing.count >= maxRequests) {
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
+  existing.count += 1;
+  return { allowed: true, remaining: maxRequests - existing.count, retryAfterSeconds: 0 };
+}
+
+export function getClientIp(req: any): string {
+  const xff = req?.headers?.["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) {
+    return xff.split(",")[0].trim();
+  }
+  return String(req?.ip || req?.socket?.remoteAddress || "unknown");
+}
+
+function base64UrlDecodeToBuffer(str: string): Buffer {
+  const normalized = str.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
+  return Buffer.from(normalized + pad, "base64");
+}
+
+async function fetchGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && certsExpiresAt > now && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+
+  const res = await fetch(GOOGLE_CERTS_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Google Secure Token certs: HTTP ${res.status}`);
+  }
+  const cacheControl = res.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.min(Number(maxAgeMatch[1]), 21600) : 3600;
+
+  const json = (await res.json()) as Record<string, string>;
+  if (json && typeof json === "object" && Object.keys(json).length > 0) {
+    cachedCerts = json;
+    certsExpiresAt = now + maxAgeSec * 1000;
+  }
+  return cachedCerts;
+}
+
+/**
+ * Cryptographically verifies a Firebase ID token JWT using Google's official RS256 X.509 certificates
+ * (and validates header, signature, aud, iss, exp, iat, and sub).
+ * Never trusts unsigned or decode-only JWT payloads.
+ */
+export async function verifyFirebaseJwtSignature(token: string): Promise<AuthenticatedUser | null> {
+  if (!token || typeof token !== "string") return null;
+  const trimmed = token.trim();
+  if (!trimmed || trimmed.length > 8192) return null;
+
+  const cached = verifiedTokenCache.get(trimmed);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.user;
+  }
+
+  const parts = trimmed.split(".");
+  if (parts.length !== 3) return null;
+
+  try {
+    const header = JSON.parse(base64UrlDecodeToBuffer(parts[0]).toString("utf8"));
+    const payload = JSON.parse(base64UrlDecodeToBuffer(parts[1]).toString("utf8"));
+
+    if (!header || header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
+      return null;
+    }
+
+    const expectedProject =
+      process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || "swapskill-abbe1";
+    const expectedIssuer = `https://securetoken.google.com/${expectedProject}`;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (payload.aud !== expectedProject || payload.iss !== expectedIssuer) {
+      return null;
+    }
+    if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
+      return null;
+    }
+    if (typeof payload.iat !== "number" || payload.iat > nowSec + 300) {
+      return null;
+    }
+    const uid = typeof payload.sub === "string" && payload.sub.length > 0 && payload.sub.length <= 128
+      ? payload.sub
+      : "";
+    if (!uid) return null;
+
+    let certs = await fetchGooglePublicCerts(false);
+    let certPem = certs[header.kid];
+    if (!certPem) {
+      certs = await fetchGooglePublicCerts(true);
+      certPem = certs[header.kid];
+    }
+    if (!certPem) {
+      return null;
+    }
+
+    const signingInput = `${parts[0]}.${parts[1]}`;
+    const signatureBuf = base64UrlDecodeToBuffer(parts[2]);
+    const verifier = crypto.createVerify("RSA-SHA256");
+    verifier.update(signingInput);
+    verifier.end();
+
+    const isValidSig = verifier.verify(certPem, signatureBuf);
+    if (!isValidSig) {
+      return null;
+    }
+
+    const user: AuthenticatedUser = {
+      uid,
+      email: typeof payload.email === "string" ? payload.email : undefined,
+      emailVerified: Boolean(payload.email_verified),
+    };
+
+    if (verifiedTokenCache.size > 5000) {
+      verifiedTokenCache.clear();
+    }
+    const ttlMs = Math.min((payload.exp - nowSec) * 1000, 300_000);
+    if (ttlMs > 5000) {
+      verifiedTokenCache.set(trimmed, { user, expiresAt: Date.now() + ttlMs });
+    }
+    return user;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fallback cryptographic check via Firebase Identity Toolkit `accounts:lookup`
+ * (only returns trusted user when lookupRes.ok === true and localId matches).
+ */
+export async function verifyFirebaseTokenViaIdentityToolkit(token: string): Promise<AuthenticatedUser | null> {
+  if (!token || typeof token !== "string") return null;
+  const apiKey = process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY || "";
+  if (!apiKey) return null;
+
+  try {
+    const lookupRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken: token.trim() }),
+      }
+    );
+    if (!lookupRes.ok) return null;
+    const data: any = await lookupRes.json();
+    const apiUser = data?.users?.[0];
+    if (!apiUser?.localId) return null;
+    return {
+      uid: String(apiUser.localId),
+      email: typeof apiUser.email === "string" ? apiUser.email : undefined,
+      emailVerified: Boolean(apiUser.emailVerified),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyFirebaseIdTokenStrict(token: string): Promise<AuthenticatedUser | null> {
+  const sigVerified = await verifyFirebaseJwtSignature(token);
+  if (sigVerified) return sigVerified;
+  return verifyFirebaseTokenViaIdentityToolkit(token);
+}
+
+export function extractBearerOrBodyToken(req: any): string {
+  const authHeader = req?.headers?.authorization || req?.headers?.Authorization;
+  if (typeof authHeader === "string" && authHeader.trim()) {
+    return authHeader.startsWith("Bearer ") ? authHeader.substring(7).trim() : authHeader.trim();
+  }
+  let body = req?.body;
+  if (typeof body === "string") {
+    try {
+      body = JSON.parse(body);
+    } catch {
+      body = undefined;
+    }
+  }
+  if (body && typeof body.idToken === "string" && body.idToken.trim()) {
+    return body.idToken.trim();
+  }
+  return "";
+}
+
+export function getCandidateDatabaseIds(req?: any): string[] {
+  const headerDb =
+    typeof req?.headers?.["x-swapskill-db-id"] === "string"
+      ? req.headers["x-swapskill-db-id"].trim()
+      : "";
+  const isSafeDbId = headerDb && /^[a-zA-Z0-9_-]{1,120}$/.test(headerDb);
+
+  return Array.from(
+    new Set([
+      ...(isSafeDbId ? [headerDb] : []),
+      process.env.FIREBASE_DATABASE_ID || "",
+      process.env.VITE_FIREBASE_DATABASE_ID || "",
+      "ai-studio-swapskill-db6844d4-4c42-40a1-9e12-e79d9b221238",
+      "(default)",
+    ].filter(Boolean))
+  );
+}
+
+export function isValidFirestoreDocId(id: unknown): id is string {
+  if (typeof id !== "string") return false;
+  const trimmed = id.trim();
+  return (
+    trimmed.length >= 1 &&
+    trimmed.length <= 256 &&
+    !trimmed.includes("/") &&
+    !trimmed.includes("\\") &&
+    !trimmed.includes("..")
+  );
+}
+
+function normalizeOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed === "*") return "";
+  if (
+    /^https?:\/\//i.test(trimmed) ||
+    /^capacitor:\/\//i.test(trimmed) ||
+    /^ionic:\/\//i.test(trimmed)
+  ) {
+    return trimmed.toLowerCase();
+  }
+  return `https://${trimmed.toLowerCase()}`;
+}
+
+export function getAllowedOriginsSet(): Set<string> {
+  const isProduction = process.env.NODE_ENV === "production";
+  const explicitEnvOrigins = [
+    process.env.CORS_ORIGIN || "",
+    process.env.ALLOWED_ORIGINS || "",
+    process.env.FRONTEND_URL || "",
+    process.env.VERCEL_FRONTEND_URL || "",
+    process.env.PUBLIC_APP_URL || "",
+    process.env.VITE_PUBLIC_APP_URL || "",
+    process.env.VERCEL_URL || "",
+  ]
+    .flatMap((entry) => entry.split(","))
+    .map(normalizeOrigin)
+    .filter(Boolean);
+
+  return new Set<string>([
+    ...explicitEnvOrigins,
+    "https://swap-skill1.vercel.app",
+    "https://swapskill.ai.studio",
+    "https://swapskill.app",
+    "https://www.swapskill.app",
+    "https://localhost",
+    "capacitor://localhost",
+    "ionic://localhost",
+    "http://localhost",
+    ...(!isProduction
+      ? [
+          "http://localhost:3000",
+          "http://127.0.0.1:3000",
+          "http://localhost:5173",
+          "http://127.0.0.1:5173",
+        ]
+      : []),
+  ]);
+}
+
+/**
+ * Applies strict origin-validated CORS headers on serverless endpoints.
+ * Never sets `Access-Control-Allow-Origin: *` alongside `Access-Control-Allow-Credentials: true`.
+ */
+export function applyStrictCors(
+  req: any,
+  res: any,
+  methods = "GET,POST,OPTIONS"
+): { preflightHandled: boolean; originAllowed: boolean } {
+  res.setHeader("Vary", "Origin");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  const rawOrigin = typeof req?.headers?.origin === "string" ? req.headers.origin.trim() : "";
+
+  if (!rawOrigin) {
+    if (req?.method === "OPTIONS") {
+      res.setHeader("Access-Control-Allow-Methods", methods);
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, X-SwapSkill-Db-Id, X-Firebase-AppCheck"
+      );
+      res.status(204).end();
+      return { preflightHandled: true, originAllowed: true };
+    }
+    return { preflightHandled: false, originAllowed: true };
+  }
+
+  const normalizedReqOrigin = rawOrigin.replace(/\/+$/, "").toLowerCase();
+  const reqHost =
+    typeof req?.headers?.host === "string" ? req.headers.host.trim().toLowerCase() : "";
+  const forwardedHostRaw =
+    typeof req?.headers?.["x-forwarded-host"] === "string"
+      ? req.headers["x-forwarded-host"]
+      : "";
+  const forwardedHost = forwardedHostRaw.split(",")[0]?.trim().toLowerCase() || "";
+
+  const isSameHostOrigin =
+    (Boolean(reqHost) &&
+      (normalizedReqOrigin === `https://${reqHost}` || normalizedReqOrigin === `http://${reqHost}`)) ||
+    (Boolean(forwardedHost) &&
+      (normalizedReqOrigin === `https://${forwardedHost}` ||
+        normalizedReqOrigin === `http://${forwardedHost}`));
+
+  const isAllowed = getAllowedOriginsSet().has(normalizedReqOrigin) || isSameHostOrigin;
+  if (isAllowed) {
+    res.setHeader("Access-Control-Allow-Origin", rawOrigin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+    res.setHeader("Access-Control-Allow-Methods", methods);
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, X-SwapSkill-Db-Id, X-Firebase-AppCheck"
+    );
+    if (req?.method === "OPTIONS") {
+      res.status(204).end();
+      return { preflightHandled: true, originAllowed: true };
+    }
+    return { preflightHandled: false, originAllowed: true };
+  }
+
+  if (req?.method === "OPTIONS") {
+    res.status(403).json({ error: "CORS origin not allowed" });
+    return { preflightHandled: true, originAllowed: false };
+  }
+  return { preflightHandled: false, originAllowed: false };
+}
+
+function base64UrlEncode(str: string | Buffer): string {
+  return Buffer.from(str)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+export function getServiceAccountCredentials(): {
+  project_id: string;
+  client_email: string;
+  private_key: string;
+} | null {
+  const envRaw =
+    process.env.FIREBASE_SERVICE_ACCOUNT ||
+    process.env.FCM_SERVICE_ACCOUNT_KEY ||
+    process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON;
+
+  if (envRaw) {
+    for (const candidate of [
+      envRaw,
+      (() => {
+        try {
+          return Buffer.from(envRaw, "base64").toString("utf8");
+        } catch {
+          return "";
+        }
+      })(),
+    ]) {
+      if (!candidate) continue;
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed.client_email && parsed.private_key) {
+          return {
+            project_id: parsed.project_id || DEFAULT_PROJECT_ID,
+            client_email: parsed.client_email,
+            private_key: String(parsed.private_key).replace(/\\n/g, "\n"),
+          };
+        }
+      } catch {
+        // try next form
+      }
+    }
+  }
+
+  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+  const privateKey = process.env.FIREBASE_PRIVATE_KEY;
+  if (clientEmail && privateKey) {
+    return {
+      project_id: DEFAULT_PROJECT_ID,
+      client_email: clientEmail,
+      private_key: privateKey.replace(/\\n/g, "\n"),
+    };
+  }
+
+  return null;
+}
+
+let cachedSaToken: string | null = null;
+let saTokenExpiresAt = 0;
+
+export async function getGoogleOAuthAccessToken(): Promise<{
+  token: string;
+  projectId: string;
+} | null> {
+  const sa = getServiceAccountCredentials();
+  if (!sa) return null;
+
+  const now = Math.floor(Date.now() / 1000);
+  if (cachedSaToken && saTokenExpiresAt > now + 120) {
+    return { token: cachedSaToken, projectId: sa.project_id };
+  }
+
+  const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claimSet = base64UrlEncode(
+    JSON.stringify({
+      iss: sa.client_email,
+      scope: "https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore",
+      aud: "https://oauth2.googleapis.com/token",
+      exp: now + 3600,
+      iat: now,
+    })
+  );
+
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(`${header}.${claimSet}`);
+  const signature = base64UrlEncode(signer.sign(sa.private_key));
+  const assertion = `${header}.${claimSet}.${signature}`;
+
+  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${assertion}`,
+  });
+
+  if (!tokenRes.ok) {
+    return null;
+  }
+
+  const data: any = await tokenRes.json();
+  if (!data?.access_token) return null;
+  cachedSaToken = data.access_token;
+  saTokenExpiresAt = now + (Number(data.expires_in) || 3600);
+  return { token: cachedSaToken!, projectId: sa.project_id };
+}
+
+/**
+ * Sanitizes an FCM `data` payload so every value is a string, base64 `data:` image URLs
+ * are stripped (preventing 10KB-50KB avatar strings from overflowing FCM's 4096-byte limit),
+ * and total serialized JSON size stays safely below FCM's 4096-byte cap.
+ */
+export function sanitizeFcmDataPayload(raw: Record<string, any>): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw || {})) {
+    if (v === undefined || v === null) continue;
+    let str = typeof v === "object" ? JSON.stringify(v) : String(v);
+    const trimmed = str.trim();
+    const isMediaField = /photo|icon|avatar|image/i.test(k);
+    if (/^data:/i.test(trimmed) || (isMediaField && trimmed.length > 1000)) {
+      str = "";
+    } else if (k === "fullMessage" && str.length > 800) {
+      str = str.slice(0, 800);
+    } else if ((k === "body" || k === "message") && str.length > 450) {
+      str = str.slice(0, 450);
+    } else if ((k === "title" || k === "callerName" || k === "senderName" || k === "skillName") && str.length > 160) {
+      str = str.slice(0, 160);
+    } else if (k === "backendUrl" && str.length > 256) {
+      str = str.slice(0, 256);
+    }
+    result[k] = str;
+  }
+
+  const MAX_BYTES = 3500;
+  const droppableOrder = [
+    "receiverPhoto",
+    "callerPhoto",
+    "senderPhoto",
+    "icon",
+    "fullMessage",
+    "skillName",
+    "backendUrl",
+  ];
+  for (const key of droppableOrder) {
+    if (Buffer.byteLength(JSON.stringify(result), "utf8") <= MAX_BYTES) break;
+    if (key in result && result[key]) {
+      result[key] = "";
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(result), "utf8") > MAX_BYTES && result.body) {
+    result.body = result.body.slice(0, 120);
+  }
+  return result;
+}
+
+/**
+ * Validates and resolves backendUrl to an allowlisted HTTPS SwapSkill origin or request host,
+ * preventing untrusted host reflection into push notifications.
+ */
+export function resolveSafeBackendUrl(req: any, candidateUrl?: unknown): string {
+  const forwardedHostRaw =
+    typeof req?.headers?.["x-forwarded-host"] === "string" ? req.headers["x-forwarded-host"] : "";
+  const forwardedHost = forwardedHostRaw.split(",")[0]?.trim().toLowerCase() || "";
+  const reqHost = (forwardedHost || (typeof req?.headers?.host === "string" ? req.headers.host.trim().toLowerCase() : ""))
+    .replace(/\/+$/, "");
+
+  const allowedOrigins = getAllowedOriginsSet();
+  if (typeof candidateUrl === "string" && candidateUrl.trim()) {
+    try {
+      const parsed = new URL(candidateUrl.trim());
+      if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
+        const origin = parsed.origin.toLowerCase();
+        const isSameReqHost =
+          Boolean(reqHost) &&
+          !reqHost.includes("localhost") &&
+          !reqHost.startsWith("127.0.0.1") &&
+          (parsed.host.toLowerCase() === reqHost || parsed.hostname.toLowerCase() === reqHost);
+        if (allowedOrigins.has(origin) || isSameReqHost) {
+          return origin;
+        }
+      }
+    } catch {
+      // Fall back to safe server host below
+    }
+  }
+
+  if (reqHost && !reqHost.includes("localhost") && !reqHost.startsWith("127.0.0.1")) {
+    return `https://${reqHost}`;
+  }
+  return "https://swapskill.ai.studio";
+}
+
+export function sanitizeServerError(err: unknown, fallback: string): string {
+  if (process.env.NODE_ENV === "production") {
+    return fallback;
+  }
+  const msg = typeof (err as any)?.message === "string" ? (err as any).message.trim() : "";
+  if (!msg || msg.length > 200 || /credential|token|private_key|secret|password|stack/i.test(msg)) {
+    return fallback;
+  }
+  return msg;
+}
+
+export type AppCheckEnforcementMode = "off" | "monitor" | "enforce";
+
+export function getAppCheckEnforcementMode(): AppCheckEnforcementMode {
+  const raw = String(process.env.APP_CHECK_ENFORCEMENT || "off").trim().toLowerCase();
+  if (raw === "enforce" || raw === "monitor") return raw;
+  return "off";
+}
+
+export async function evaluateAppCheckHeader(
+  req: any,
+  adminApp?: any
+): Promise<{ allowed: boolean; mode: AppCheckEnforcementMode; statusCode?: number; error?: string }> {
+  const mode = getAppCheckEnforcementMode();
+  const token =
+    typeof req?.headers?.["x-firebase-appcheck"] === "string"
+      ? req.headers["x-firebase-appcheck"].trim()
+      : "";
+
+  if (mode === "off") {
+    return { allowed: true, mode };
+  }
+
+  if (!token) {
+    if (mode === "enforce") {
+      return {
+        allowed: false,
+        mode,
+        statusCode: 401,
+        error: "App Check verification required.",
+      };
+    }
+    return { allowed: true, mode };
+  }
+
+  if (!adminApp) {
+    return mode === "enforce"
+      ? { allowed: false, mode, statusCode: 503, error: "App Check verifier unavailable." }
+      : { allowed: true, mode };
+  }
+
+  try {
+    const { getAppCheck } = await import("firebase-admin/app-check");
+    await getAppCheck(adminApp).verifyToken(token);
+    return { allowed: true, mode };
+  } catch {
+    if (mode === "enforce") {
+      return {
+        allowed: false,
+        mode,
+        statusCode: 401,
+        error: "Invalid Firebase App Check token.",
+      };
+    }
+    return { allowed: true, mode };
+  }
+}
+
+

@@ -1,0 +1,1294 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import {
+  getResolvedIceServers,
+  METERED_DEFAULT_TURN_URLS,
+  normalizeStunUrl,
+  normalizeTurnUrl,
+} from "../api/webrtc/ice-servers";
+import { auth } from "../src/firebase";
+import {
+  callSignalingService,
+  generateUniqueCallId,
+  generateUniqueSessionId,
+  isBusyCallOutcome,
+  isPartnerPresenceBusy,
+  resolveMutualGlare,
+} from "../src/services/callSignalingService";
+import { attachCallNetworkMonitor } from "../src/services/mobile/network";
+import {
+  parseSdpIceUfrags,
+  RemoteVideoHealthTracker,
+  sanitizeIceServers,
+  sanitizeIceUrl,
+  WebRTCService,
+} from "../src/services/webrtcService";
+import {
+  DEFAULT_PRODUCTION_BACKEND_URL,
+  formatFriendlyApiError,
+  getProductionBackendUrl,
+  isNetworkFetchError,
+} from "../src/utils/apiConfig";
+
+test("isBusyCallOutcome detects busy outcomes without false positives", () => {
+  assert.equal(isBusyCallOutcome({ status: "busy" }), true);
+  assert.equal(
+    isBusyCallOutcome({ status: "rejected", endReason: "user_busy" }),
+    true
+  );
+  assert.equal(
+    isBusyCallOutcome({ status: "ended", endReason: "busy" }),
+    true
+  );
+
+  assert.equal(
+    isBusyCallOutcome({ status: "rejected", endReason: "User declined the call" }),
+    false
+  );
+  assert.equal(
+    isBusyCallOutcome({ status: "ended", endReason: "glare_merged" }),
+    false
+  );
+  assert.equal(isBusyCallOutcome({ status: "ringing" }), false);
+  assert.equal(isBusyCallOutcome(null), false);
+});
+
+test("resolveMutualGlare breaks simultaneous dialing ties symmetrically and returns busy when connected", () => {
+  const uidA = "alpha_user_1";
+  const uidB = "zeta_user_2";
+
+  // Symmetric resolution: exactly one keeps outgoing and one switches to incoming
+  assert.equal(resolveMutualGlare(uidA, uidB, false), "keep_outgoing");
+  assert.equal(resolveMutualGlare(uidB, uidA, false), "switch_to_incoming");
+
+  // Once connected, any new incoming call triggers busy regardless of UID order
+  assert.equal(resolveMutualGlare(uidA, uidB, true), "busy");
+  assert.equal(resolveMutualGlare(uidB, uidA, true), "busy");
+});
+
+test("isPartnerPresenceBusy never blocks partner in same Live Swap session while still blocking 3rd-party calls", () => {
+  const now = Date.now();
+
+  // Partner waiting in the same Live Swap session must NOT be marked busy
+  assert.equal(
+    isPartnerPresenceBusy(
+      {
+        inCall: true,
+        inCallUpdatedAt: now,
+        inCallSessionId: "sess_live_1",
+        inCallPartnerUid: "user_A",
+        inCallState: "waiting",
+      },
+      { sessionId: "sess_live_1", currentUserId: "user_A", callId: "call_1" }
+    ),
+    false
+  );
+
+  // Partner actively talking with a DIFFERENT user in a different session MUST be busy
+  assert.equal(
+    isPartnerPresenceBusy(
+      {
+        inCall: true,
+        inCallUpdatedAt: now,
+        inCallSessionId: "sess_other_9",
+        inCallPartnerUid: "user_C",
+        inCallId: "call_other_9",
+        inCallState: "active",
+      },
+      { sessionId: "sess_live_1", currentUserId: "user_A", callId: "call_1" }
+    ),
+    true
+  );
+
+  // Stale presence older than 2 hours is ignored
+  assert.equal(
+    isPartnerPresenceBusy(
+      {
+        inCall: true,
+        inCallUpdatedAt: now - 3 * 60 * 60 * 1000,
+        inCallSessionId: "sess_other_9",
+        inCallPartnerUid: "user_C",
+        inCallState: "active",
+      },
+      { sessionId: "sess_live_1", currentUserId: "user_A", callId: "call_1" }
+    ),
+    false
+  );
+});
+
+test("callSignalingService active call context tracks partner, caller role, connected status, and clears cleanly", () => {
+  const sessionId = generateUniqueSessionId("test_sess");
+  const callId = generateUniqueCallId(sessionId);
+
+  callSignalingService.registerActiveCall(sessionId, callId, {
+    partnerUid: "partner_123",
+    isCaller: true,
+    isConnected: false,
+  });
+
+  const beforeConnect = callSignalingService.getActiveCallContext();
+  assert.equal(callSignalingService.isUserInCall(), true);
+  assert.equal(beforeConnect.sessionId, sessionId);
+  assert.equal(beforeConnect.callId, callId);
+  assert.equal(beforeConnect.partnerUid, "partner_123");
+  assert.equal(beforeConnect.isCaller, true);
+  assert.equal(beforeConnect.isConnected, false);
+
+  callSignalingService.setActiveCallConnected(callId);
+  const afterConnect = callSignalingService.getActiveCallContext();
+  assert.equal(afterConnect.isConnected, true);
+
+  callSignalingService.unregisterActiveCall(sessionId, callId);
+  const afterClear = callSignalingService.getActiveCallContext();
+  assert.equal(callSignalingService.isUserInCall(), false);
+  assert.equal(afterClear.callId, null);
+  assert.equal(afterClear.sessionId, null);
+  assert.equal(afterClear.partnerUid, null);
+  assert.equal(afterClear.isConnected, false);
+});
+
+test("ICE URL sanitization and TURN detection identify relay servers accurately", () => {
+  assert.equal(sanitizeIceUrl("turn://relay.example.com:3478", true), "turn:relay.example.com:3478");
+  assert.equal(sanitizeIceUrl("relay.example.com:5349?transport=tls", true), "turns:relay.example.com:5349?transport=tls");
+
+  const stunOnly = sanitizeIceServers([{ urls: "stun:stun.l.google.com:19302" }]);
+  assert.equal(WebRTCService.hasTurnServer(stunOnly), false);
+
+  const withTurn = sanitizeIceServers([
+    { urls: "stun:stun.l.google.com:19302" },
+    {
+      urls: ["turn://global.relay.metered.ca:80", "turns:global.relay.metered.ca:443?transport=tcp"],
+      username: "u",
+      credential: "p",
+    },
+  ]);
+  assert.equal(WebRTCService.hasTurnServer(withTurn), true);
+});
+
+test("Network fetch errors never leak raw 'Failed to fetch' strings to user-facing messages", () => {
+  const typeErr = new TypeError("Failed to fetch");
+  assert.equal(isNetworkFetchError(typeErr), true);
+  assert.equal(
+    formatFriendlyApiError(typeErr, "Could not save review right now."),
+    "Could not save review right now."
+  );
+
+  const iosSafariErr = new Error("Load failed");
+  assert.equal(isNetworkFetchError(iosSafariErr), true);
+  assert.equal(
+    formatFriendlyApiError(iosSafariErr, "Friendly fallback"),
+    "Friendly fallback"
+  );
+
+  assert.equal(
+    formatFriendlyApiError(new Error("Rating must be between 1 and 5."), "Friendly fallback"),
+    "Rating must be between 1 and 5."
+  );
+});
+
+test("Production backend default URL targets deployed Vercel backend (https://swap-skill1.vercel.app)", () => {
+  assert.equal(DEFAULT_PRODUCTION_BACKEND_URL, "https://swap-skill1.vercel.app");
+  assert.equal(getProductionBackendUrl(), "https://swap-skill1.vercel.app");
+});
+
+test("ICE server resolver removes dead stun.relay.metered.ca, removes ExpressTurn, never converts STUN to TURN, and exposes Metered diagnostics", () => {
+  // Never coerce STUN URLs into TURN
+  assert.equal(normalizeTurnUrl("stun:stun.l.google.com:19302"), "");
+  assert.equal(normalizeTurnUrl("stuns://stun.example.com:5349"), "");
+  assert.equal(normalizeTurnUrl("turn:free.expressturn.com:3478"), "");
+  assert.equal(normalizeTurnUrl("turn://global.relay.metered.ca:80"), "turn:global.relay.metered.ca:80");
+
+  // Dead STUN host rejected
+  assert.equal(normalizeStunUrl("stun:stun.relay.metered.ca:80"), "");
+  assert.equal(normalizeStunUrl("stun:stun.l.google.com:19302"), "stun:stun.l.google.com:19302");
+
+  // sanitizeIceUrl also drops dead/obsolete hosts and rejects credential-less TURN entries
+  assert.equal(sanitizeIceUrl("stun:stun.relay.metered.ca:80"), null);
+  assert.equal(sanitizeIceUrl("turn:free.expressturn.com:3478", true), null);
+  const droppedMissingCredTurn = sanitizeIceServers([
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "turn:global.relay.metered.ca:80", username: "", credential: "" },
+  ]);
+  assert.equal(WebRTCService.hasTurnServer(droppedMissingCredTurn), false);
+
+  const envKeys = [
+    "EXPRESSTURN_URL",
+    "EXPRESSTURN_USERNAME",
+    "EXPRESSTURN_CREDENTIAL",
+    "METERED_TURN_URL",
+    "METERED_TURN_USERNAME",
+    "METERED_TURN_CREDENTIAL",
+    "TURN_URL",
+    "TURN_USERNAME",
+    "TURN_CREDENTIAL",
+  ];
+  const savedEnv: Record<string, string | undefined> = {};
+  for (const k of envKeys) savedEnv[k] = process.env[k];
+
+  try {
+    for (const k of envKeys) delete process.env[k];
+    // Even if stale ExpressTurn vars exist, ExpressTurn must be ignored
+    process.env.EXPRESSTURN_URL = "turn:free.expressturn.com:3478";
+    process.env.EXPRESSTURN_USERNAME = "stale";
+    process.env.EXPRESSTURN_CREDENTIAL = "stale";
+
+    const missingCreds = getResolvedIceServers();
+    assert.equal(missingCreds.turnConfigured, false);
+    assert.equal(missingCreds.turnEnabled, false);
+    assert.equal(missingCreds.turnProvider, null);
+    assert.match(missingCreds.diagnostic, /METERED_TURN_USERNAME/);
+    assert.match(missingCreds.diagnostic, /METERED_TURN_CREDENTIAL/);
+    assert.equal(
+      missingCreds.iceServers.some((s) => JSON.stringify(s.urls).includes("expressturn") || JSON.stringify(s.urls).includes("stun.relay.metered.ca")),
+      false
+    );
+
+    // Configured Metered creds emit all 4 Metered relay endpoints + credentials
+    process.env.METERED_TURN_USERNAME = "metered_user_ok";
+    process.env.METERED_TURN_CREDENTIAL = "metered_pass_ok";
+    const configured = getResolvedIceServers();
+    assert.equal(configured.turnConfigured, true);
+    assert.equal(configured.turnEnabled, true);
+    assert.equal(configured.turnProvider, "metered");
+    const meteredEntry = configured.iceServers.find((s) => s.username === "metered_user_ok");
+    assert.ok(meteredEntry);
+    assert.equal(meteredEntry?.credential, "metered_pass_ok");
+    assert.deepEqual(meteredEntry?.urls, METERED_DEFAULT_TURN_URLS);
+  } finally {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test("WebRTCService.fetchIceServers retries transient failures and verifyMediaFlow gates Connected status on real transport/RTP", async () => {
+  const prevFetch = globalThis.fetch;
+  let calls = 0;
+
+  WebRTCService.resetIceCacheForTests();
+  Object.defineProperty(auth, "currentUser", {
+    configurable: true,
+    get: () => ({ uid: "test_uid_1", getIdToken: async () => "fake_token" }),
+  });
+
+  (globalThis as any).fetch = async () => {
+    calls++;
+    if (calls === 1) {
+      return { ok: false, status: 503, json: async () => ({ error: "cold start" }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          {
+            urls: ["turn:global.relay.metered.ca:80", "turns:global.relay.metered.ca:443?transport=tcp"],
+            username: "u_retry",
+            credential: "p_retry",
+          },
+        ],
+        turnConfigured: true,
+        turnProvider: "metered",
+        diagnostic: "ok",
+      }),
+    };
+  };
+
+  try {
+    const servers = await WebRTCService.fetchIceServers(true);
+    assert.equal(calls, 2, "fetchIceServers must retry once after transient 503");
+    assert.equal(WebRTCService.hasTurnServer(servers), true);
+    assert.equal(WebRTCService.getLastIceBootstrapStatus().turnProvider, "metered");
+
+    // Verify verifyMediaFlow rejects unconnected peerConnections when getStats returns 0 bytes
+    const webrtc = new WebRTCService();
+    (webrtc as any).peerConnection = {
+      signalingState: "stable",
+      connectionState: "connecting",
+      iceConnectionState: "checking",
+      getStats: async () => new Map([["r1", { type: "inbound-rtp", kind: "audio", bytesReceived: 0 }]]),
+    };
+    const unconnectedFlow = await webrtc.verifyMediaFlow();
+    assert.equal(unconnectedFlow.connected, false);
+    assert.equal(unconnectedFlow.mediaFlowing, false);
+
+    (webrtc as any).peerConnection.connectionState = "connected";
+    (webrtc as any).peerConnection.iceConnectionState = "connected";
+    (webrtc as any).peerConnection.getStats = async () =>
+      new Map([
+        ["r1", { type: "inbound-rtp", kind: "audio", bytesReceived: 1240 }],
+        ["r2", { type: "inbound-rtp", kind: "video", bytesReceived: 8420 }],
+      ]);
+    const connectedFlow = await webrtc.verifyMediaFlow();
+    assert.equal(connectedFlow.connected, true);
+    assert.equal(connectedFlow.mediaFlowing, true);
+    assert.equal(connectedFlow.inboundAudioBytes, 1240);
+    assert.equal(connectedFlow.inboundVideoBytes, 8420);
+  } finally {
+    delete (auth as any).currentUser;
+    (globalThis as any).fetch = prevFetch;
+    WebRTCService.resetIceCacheForTests();
+  }
+});
+
+test("CallSignalingService buffers caller ICE candidates before calls/{callId} exists & modals do not blindly mark Connected", async () => {
+  const callId = generateUniqueCallId("ice_buffer_test");
+  await callSignalingService.addCallerCandidate(callId, {
+    candidate: "candidate:1 1 udp 2122260223 192.168.1.10 54321 typ host",
+    sdpMid: "0",
+    sdpMLineIndex: 0,
+    usernameFragment: "ufrag",
+  } as RTCIceCandidate);
+
+  assert.equal(callSignalingService.isCallerCallDocCreated(callId), false);
+  const queues = (callSignalingService as any).iceFlushQueues as Map<string, { items: any[] }>;
+  assert.equal(queues.get(`caller:${callId}`)?.items.length, 1, "Caller ICE candidate must stay buffered until call doc exists");
+
+  // Attempting manual flush before createdCallDocs must keep item buffered
+  callSignalingService.flushIceCandidates("caller", callId);
+  assert.equal(queues.get(`caller:${callId}`)?.items.length, 1);
+  callSignalingService.markCallTerminated(callId);
+
+  const chatSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/ChatCallModal.tsx"), "utf8");
+  const liveSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/LiveSwapCallModal.tsx"), "utf8");
+  assert.equal(chatSrc.includes("confirmPeerConnected"), true);
+  assert.equal(liveSrc.includes("confirmOffererConnected"), true);
+  assert.equal(liveSrc.includes("confirmAnswererConnected"), true);
+  assert.equal(chatSrc.includes("checks % 8"), false, "Video srcObject must not be reset every 8th poll check");
+});
+
+test("WebRTCService waits for delayed auth restoration, validates TURN creds strictly, and verifies relay via getStats()", async () => {
+  const prevFetch = globalThis.fetch;
+  let currentUser: any = null;
+  let authListener: ((u: any) => void) | null = null;
+
+  WebRTCService.resetIceCacheForTests();
+  Object.defineProperty(auth, "currentUser", {
+    configurable: true,
+    get: () => currentUser,
+  });
+  const prevOnAuthStateChanged = (auth as any).onAuthStateChanged;
+  (auth as any).onAuthStateChanged = (cb: (u: any) => void) => {
+    authListener = cb;
+    return () => {
+      authListener = null;
+    };
+  };
+
+  let fetchCount = 0;
+  (globalThis as any).fetch = async () => {
+    fetchCount++;
+    // Simulate backend accidentally setting turnEnabled=true but omitting TURN credentials -> must NOT mark turnConfigured=true
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+        turnEnabled: true,
+        turnProvider: "metered",
+      }),
+    };
+  };
+
+  try {
+    const fetchPromise = WebRTCService.fetchIceServers(true);
+    setTimeout(() => {
+      currentUser = { uid: "delayed_uid", getIdToken: async () => "delayed_tok" };
+      authListener?.(currentUser);
+    }, 30);
+
+    const servers = await fetchPromise;
+    assert.equal(fetchCount, 1, "fetchIceServers must wait for restored auth user before hitting /api/webrtc/ice-servers");
+    assert.equal(WebRTCService.hasTurnServer(servers), false);
+    assert.equal(WebRTCService.getLastIceBootstrapStatus().turnConfigured, false, "STUN-only response must never be marked turnConfigured=true");
+
+    const webrtc = new WebRTCService();
+    (webrtc as any).peerConnection = {
+      signalingState: "stable",
+      connectionState: "connected",
+      iceConnectionState: "connected",
+      getStats: async () =>
+        new Map<string, any>([
+          ["loc1", { id: "loc1", type: "local-candidate", candidateType: "relay" }],
+          ["rem1", { id: "rem1", type: "remote-candidate", candidateType: "srflx" }],
+          ["pair1", { id: "pair1", type: "candidate-pair", state: "succeeded", nominated: true, localCandidateId: "loc1", remoteCandidateId: "rem1" }],
+          ["rtp1", { id: "rtp1", type: "inbound-rtp", kind: "audio", bytesReceived: 512 }],
+        ]),
+    };
+    const relayFlow = await webrtc.verifyMediaFlow();
+    assert.equal(relayFlow.connected, true);
+    assert.equal(relayFlow.usingRelay, true);
+  } finally {
+    delete (auth as any).currentUser;
+    (auth as any).onAuthStateChanged = prevOnAuthStateChanged;
+    (globalThis as any).fetch = prevFetch;
+    WebRTCService.resetIceCacheForTests();
+  }
+});
+
+test("Native accepted-call handling registers listener before pending poll and retains pending call until JS handoff", () => {
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), "src/App.tsx"), "utf8");
+  const pluginSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "android/app/src/main/java/com/swapskill/app/CallForegroundPlugin.java"),
+    "utf8"
+  );
+
+  const listenerIdx = appSrc.indexOf("mobileForegroundService.onCallAcceptedNatively(handleNativeAcceptedCall)");
+  const pendingIdx = appSrc.indexOf("mobileForegroundService.getPendingAcceptedCall().then(handleNativeAcceptedCall)");
+  assert.ok(listenerIdx > 0 && pendingIdx > 0 && listenerIdx < pendingIdx, "onCallAcceptedNatively must register before getPendingAcceptedCall()");
+  assert.equal(appSrc.includes("handledAcceptedCallIdsRef"), true);
+  assert.equal(appSrc.includes("waitForAuthReadyBeforeJoin"), true);
+
+  const getPendingBody = pluginSrc.slice(
+    pluginSrc.indexOf("public void getPendingAcceptedCall("),
+    pluginSrc.indexOf("public void clearPendingAcceptedCall(")
+  );
+  assert.equal(
+    getPendingBody.includes("Resolving getPendingAcceptedCall from memory cache (retained until JS handoff clears)"),
+    true
+  );
+  assert.equal(getPendingBody.includes(".remove(\"pending_accepted_call_id\")\n                        .apply();\n                call.resolve(ret);"), false);
+});
+
+test("ICE candidate signatures distinguish ICE restarts by ufrag/generation and resetIceCandidateCounts preserves pending buffers", async () => {
+  const candA = "candidate:1 1 udp 2122260223 192.168.1.10 54321 typ host generation 0 ufrag abcd";
+  const candB = "candidate:1 1 udp 2122260223 192.168.1.10 54321 typ host generation 1 ufrag efgh";
+
+  const sigA = callSignalingService.getIceSignature(candA, 0, "abcd");
+  const sigB = callSignalingService.getIceSignature(candB, 0, "efgh");
+  assert.notEqual(sigA, sigB, "ICE candidates from a new restart generation/ufrag must not collide with prior generation");
+
+  const callId = generateUniqueCallId("ice_restart_reset");
+  await callSignalingService.addCallerCandidate(callId, {
+    candidate: candA,
+    sdpMid: "0",
+    sdpMLineIndex: 0,
+    usernameFragment: "abcd",
+  } as RTCIceCandidate);
+  await callSignalingService.addCalleeCandidate(callId, {
+    candidate: candA,
+    sdpMid: "0",
+    sdpMLineIndex: 0,
+    usernameFragment: "abcd",
+  } as RTCIceCandidate);
+
+  const seenMap = (callSignalingService as any).seenIceSignatures as Map<string, Set<string>>;
+  const queues = (callSignalingService as any).iceFlushQueues as Map<string, { items: any[] }>;
+  assert.equal(seenMap.get(`caller:${callId}`)?.has(sigA), true);
+  assert.equal(seenMap.get(`callee:${callId}`)?.has(sigA), true);
+  assert.equal(queues.get(`caller:${callId}`)?.items.length, 1);
+
+  // Resetting caller counters/signatures must NOT wipe un-flushed buffered caller candidates or callee signatures
+  callSignalingService.resetIceCandidateCounts(callId, "caller");
+  assert.equal(seenMap.has(`caller:${callId}`), false);
+  assert.equal(seenMap.get(`callee:${callId}`)?.has(sigA), true);
+  assert.equal(queues.get(`caller:${callId}`)?.items.length, 1);
+
+  callSignalingService.markCallTerminated(callId);
+});
+
+test("WebRTCService.verifyMediaFlow attributes usingRelay strictly to transport.selectedCandidatePairId", async () => {
+  const webrtc = new WebRTCService();
+  (webrtc as any).peerConnection = {
+    signalingState: "stable",
+    connectionState: "connected",
+    iceConnectionState: "connected",
+    getStats: async () =>
+      new Map<string, any>([
+        ["loc_relay", { id: "loc_relay", type: "local-candidate", candidateType: "relay", protocol: "tcp" }],
+        ["rem_relay", { id: "rem_relay", type: "remote-candidate", candidateType: "relay", protocol: "tcp" }],
+        ["pair_relay_unused", { id: "pair_relay_unused", type: "candidate-pair", state: "succeeded", localCandidateId: "loc_relay", remoteCandidateId: "rem_relay" }],
+        ["loc_host", { id: "loc_host", type: "local-candidate", candidateType: "host", protocol: "udp" }],
+        ["rem_srflx", { id: "rem_srflx", type: "remote-candidate", candidateType: "srflx", protocol: "udp" }],
+        ["pair_selected_direct", { id: "pair_selected_direct", type: "candidate-pair", state: "succeeded", localCandidateId: "loc_host", remoteCandidateId: "rem_srflx" }],
+        ["t1", { id: "t1", type: "transport", selectedCandidatePairId: "pair_selected_direct" }],
+        ["rtp1", { id: "rtp1", type: "inbound-rtp", kind: "audio", bytesReceived: 2048 }],
+      ]),
+  };
+
+  const directFlow = await webrtc.verifyMediaFlow();
+  assert.equal(directFlow.connected, true);
+  assert.equal(directFlow.usingRelay, false, "Unused relay pair must not report usingRelay=true when transport selects host/srflx");
+  assert.equal(directFlow.localCandidateType, "host");
+  assert.equal(directFlow.remoteCandidateType, "srflx");
+  assert.equal(directFlow.selectedProtocol, "udp");
+  assert.equal(directFlow.selectedCandidatePairState, "succeeded");
+
+  // Flip transport selection to the relay pair -> must now report usingRelay=true
+  (webrtc as any).peerConnection.getStats = async () =>
+    new Map<string, any>([
+      ["loc_relay", { id: "loc_relay", type: "local-candidate", candidateType: "relay", protocol: "tcp" }],
+      ["rem_srflx", { id: "rem_srflx", type: "remote-candidate", candidateType: "srflx", protocol: "udp" }],
+      ["pair_relay", { id: "pair_relay", type: "candidate-pair", state: "succeeded", localCandidateId: "loc_relay", remoteCandidateId: "rem_srflx" }],
+      ["t1", { id: "t1", type: "transport", selectedCandidatePairId: "pair_relay" }],
+      ["rtp1", { id: "rtp1", type: "inbound-rtp", kind: "audio", bytesReceived: 4096 }],
+    ]);
+
+  const relayFlow = await webrtc.verifyMediaFlow();
+  assert.equal(relayFlow.usingRelay, true);
+  assert.equal(relayFlow.localCandidateType, "relay");
+  assert.equal(relayFlow.selectedProtocol, "tcp");
+});
+
+test("WebRTCService.restartIce preserves pending candidates and modals wire signaled ICE restarts for network/foreground recovery", async () => {
+  const webrtc = new WebRTCService();
+  let createOfferCalled = false;
+  (webrtc as any).peerConnection = {
+    signalingState: "have-remote-offer",
+    createOffer: async () => {
+      createOfferCalled = true;
+      return { type: "offer", sdp: "v=0" };
+    },
+  };
+  (webrtc as any).pendingCandidates = [{ candidate: "candidate:1 1 udp 1 10.0.0.1 1234 typ host" }];
+
+  const deferred = await webrtc.restartIce();
+  assert.equal(deferred, null, "restartIce must defer when signalingState=have-remote-offer");
+  assert.equal(createOfferCalled, false);
+  assert.equal((webrtc as any).pendingCandidates.length, 1, "restartIce must not discard buffered pendingCandidates");
+
+  const chatSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/ChatCallModal.tsx"), "utf8");
+  const liveSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/LiveSwapCallModal.tsx"), "utf8");
+  assert.equal(chatSrc.includes("resetIceCandidateCounts(callId, \"caller\")"), true);
+  assert.equal(chatSrc.includes("resetIceCandidateCounts(callId, \"callee\")"), true);
+  assert.equal(liveSrc.includes("triggerIceRecoveryRef"), true);
+  assert.equal(liveSrc.includes("resetIceCandidateCounts(callId, \"callee\")"), true);
+  assert.equal(liveSrc.includes("triggerOffererIceRestart(\"answerer request\", true)"), true);
+
+  // TURN URL hardening checks
+  assert.equal(normalizeTurnUrl("turn:user@global.relay.metered.ca:80"), "");
+  assert.equal(normalizeTurnUrl("turns:global.relay.metered.ca:443?transport=tcp"), "turns:global.relay.metered.ca:443?transport=tcp");
+});
+
+test("attachCallNetworkMonitor initializes baseline type, detects first cellular<->wifi switch, and skips initial/unknown healthy restarts", async () => {
+  // 1. Initial cellular -> first Wi-Fi transition MUST trigger recovery
+  let listener1: ((s: { connected: boolean; connectionType: string }) => void) | null = null;
+  const recoveries1: Array<{ reason: string; force: boolean }> = [];
+  const stop1 = attachCallNetworkMonitor({
+    getCurrentStatus: async () => ({ connected: true, connectionType: "cellular" }),
+    onNetworkStatusChange: (cb) => {
+      listener1 = cb;
+      return () => { listener1 = null; };
+    },
+    getConnectionState: () => "connected",
+    getIceConnectionState: () => "connected",
+    settleDelayMs: 5,
+    onRecover: (reason, force) => recoveries1.push({ reason, force }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  listener1!({ connected: true, connectionType: "wifi" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(recoveries1.length, 1, "First cellular -> wifi event must be detected when initial status seeded cellular");
+  assert.equal(recoveries1[0].force, true);
+  stop1();
+
+  // 2. Wi-Fi -> cellular transition MUST trigger recovery
+  let listener2: ((s: { connected: boolean; connectionType: string }) => void) | null = null;
+  const recoveries2: Array<{ reason: string; force: boolean }> = [];
+  const stop2 = attachCallNetworkMonitor({
+    getCurrentStatus: async () => ({ connected: true, connectionType: "wifi" }),
+    onNetworkStatusChange: (cb) => {
+      listener2 = cb;
+      return () => { listener2 = null; };
+    },
+    getConnectionState: () => "connected",
+    getIceConnectionState: () => "connected",
+    settleDelayMs: 5,
+    onRecover: (reason, force) => recoveries2.push({ reason, force }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  listener2!({ connected: true, connectionType: "cellular" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(recoveries2.length, 1, "Wi-Fi -> cellular transition must trigger recovery");
+  stop2();
+
+  // 3. Initial event (without prior baseline) & "unknown" healthy event must NOT trigger unnecessary restarts
+  let listener3: ((s: { connected: boolean; connectionType: string }) => void) | null = null;
+  const recoveries3: Array<{ reason: string; force: boolean }> = [];
+  const stop3 = attachCallNetworkMonitor({
+    getCurrentStatus: () => new Promise(() => {}),
+    onNetworkStatusChange: (cb) => {
+      listener3 = cb;
+      return () => { listener3 = null; };
+    },
+    getConnectionState: () => "connected",
+    getIceConnectionState: () => "connected",
+    settleDelayMs: 5,
+    onRecover: (reason, force) => recoveries3.push({ reason, force }),
+  });
+  listener3!({ connected: true, connectionType: "wifi" });
+  listener3!({ connected: true, connectionType: "unknown" });
+  listener3!({ connected: true, connectionType: "wifi" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(recoveries3.length, 0, "Initial and healthy unknown/same-interface events must not trigger restarts");
+  stop3();
+});
+
+test("Answerer ICE deduplication handles same candidate string across generations without usernameFragment and buffers restart candidates", async () => {
+  const sharedCandStr = "candidate:1 1 udp 2122260223 192.168.1.50 54321 typ host";
+  const callId = generateUniqueCallId("ufragless_gen");
+
+  // 4. CallSignalingService: same candidate string without usernameFragment across two ICE generations
+  await callSignalingService.addCalleeCandidate(callId, {
+    candidate: sharedCandStr,
+    sdpMid: "0",
+    sdpMLineIndex: 0,
+    usernameFragment: null,
+  } as RTCIceCandidate);
+  const queues = (callSignalingService as any).iceFlushQueues as Map<string, { items: any[] }>;
+  assert.equal(queues.get(`callee:${callId}`)?.items.length, 1);
+
+  // Duplicate in same generation is dropped
+  await callSignalingService.addCalleeCandidate(callId, {
+    candidate: sharedCandStr,
+    sdpMid: "0",
+    sdpMLineIndex: 0,
+    usernameFragment: null,
+  } as RTCIceCandidate);
+  assert.equal(queues.get(`callee:${callId}`)?.items.length, 1);
+
+  // Resetting callee counts bumps callee ICE generation so same string in new generation is accepted while queue is preserved
+  callSignalingService.resetIceCandidateCounts(callId, "callee");
+  await callSignalingService.addCalleeCandidate(callId, {
+    candidate: sharedCandStr,
+    sdpMid: "0",
+    sdpMLineIndex: 0,
+    usernameFragment: null,
+  } as RTCIceCandidate);
+  assert.equal(queues.get(`callee:${callId}`)?.items.length, 2);
+  callSignalingService.markCallTerminated(callId);
+
+  // 5 & 6. WebRTCService Answerer: new remote ICE restart offer, missing usernameFragment, and buffered pending candidates
+  const addedCandidates: any[] = [];
+  let currentRemoteDesc: any = null;
+  const fakePc: any = {
+    signalingState: "stable",
+    connectionState: "connected",
+    iceConnectionState: "connected",
+    get remoteDescription() {
+      return currentRemoteDesc;
+    },
+    async setRemoteDescription(desc: any) {
+      currentRemoteDesc = desc;
+    },
+    async setLocalDescription() {},
+    async createAnswer() {
+      return { type: "answer", sdp: "v=0\r\na=ice-ufrag:ans1\r\n" };
+    },
+    async addIceCandidate(cand: any) {
+      addedCandidates.push(cand);
+    },
+    getSenders() { return []; },
+    getTransceivers() { return []; },
+    close() {},
+  };
+
+  const prevGlobals = {
+    RTCPeerConnection: (globalThis as any).RTCPeerConnection,
+    RTCSessionDescription: (globalThis as any).RTCSessionDescription,
+    RTCIceCandidate: (globalThis as any).RTCIceCandidate,
+    MediaStream: (globalThis as any).MediaStream,
+  };
+  (globalThis as any).RTCPeerConnection = function () { return fakePc; };
+  (globalThis as any).RTCSessionDescription = class { constructor(init: any) { Object.assign(this, init); } };
+  (globalThis as any).RTCIceCandidate = class { constructor(init: any) { Object.assign(this, init); } };
+  (globalThis as any).MediaStream = class { getTracks() { return []; } getVideoTracks() { return []; } getAudioTracks() { return []; } };
+
+  try {
+    const answerer = new WebRTCService();
+    answerer.initPeerConnection(undefined, null, { enableVideo: true, isAnswerer: true });
+
+    await answerer.createAnswer("v=0\r\na=ice-ufrag:offerGen1\r\n");
+    await answerer.addIceCandidate({ candidate: sharedCandStr, sdpMid: "0", sdpMLineIndex: 0 });
+    await answerer.addIceCandidate({ candidate: sharedCandStr, sdpMid: "0", sdpMLineIndex: 0 }); // same-gen dup -> rejected
+    assert.equal(addedCandidates.length, 1);
+
+    // Future generation candidate with new usernameFragment arrives before offerGen2 -> buffered, not lost
+    await answerer.addIceCandidate({
+      candidate: "candidate:2 1 udp 2122260223 10.0.0.2 54322 typ host",
+      sdpMid: "0",
+      sdpMLineIndex: 0,
+      usernameFragment: "offerGen2",
+    });
+    assert.equal(addedCandidates.length, 1);
+    assert.equal((answerer as any).pendingCandidates.length, 1);
+
+    // Answerer processes new remote ICE restart offer -> flushes buffered candidate
+    await answerer.createAnswer("v=0\r\na=ice-ufrag:offerGen2\r\n");
+    assert.equal(addedCandidates.length, 2);
+
+    // Same candidate string WITHOUT usernameFragment in new generation -> MUST NOT be suppressed by Gen 1
+    await answerer.addIceCandidate({ candidate: sharedCandStr, sdpMid: "0", sdpMLineIndex: 0 });
+    assert.equal(addedCandidates.length, 3);
+    // Duplicate within Gen 2 -> still rejected
+    await answerer.addIceCandidate({ candidate: sharedCandStr, sdpMid: "0", sdpMLineIndex: 0 });
+    assert.equal(addedCandidates.length, 3);
+  } finally {
+    (globalThis as any).RTCPeerConnection = prevGlobals.RTCPeerConnection;
+    (globalThis as any).RTCSessionDescription = prevGlobals.RTCSessionDescription;
+    (globalThis as any).RTCIceCandidate = prevGlobals.RTCIceCandidate;
+    (globalThis as any).MediaStream = prevGlobals.MediaStream;
+  }
+});
+
+test("Video stall detection distinguishes sustained video RTP stall, intentional camera disable, and detached rendering element", async () => {
+  // 7. Video RTP bytes stop increasing while audio RTP continues -> triggers recovery only after sustained threshold
+  let audioBytes = 1000;
+  let videoBytes = 5000;
+  const liveVideoTrack = { kind: "video", id: "rv1", readyState: "live", enabled: true, muted: false };
+  const rtc = new WebRTCService();
+  (rtc as any).remoteStream = {
+    getAudioTracks: () => [{ kind: "audio", id: "ra1", readyState: "live", enabled: true, muted: false }],
+    getVideoTracks: () => [liveVideoTrack],
+  };
+  (rtc as any).peerConnection = {
+    signalingState: "stable",
+    connectionState: "connected",
+    iceConnectionState: "connected",
+    getTransceivers: () => [],
+    getStats: async () =>
+      new Map<string, any>([
+        ["ra", { type: "inbound-rtp", kind: "audio", bytesReceived: audioBytes }],
+        ["rv", { type: "inbound-rtp", kind: "video", bytesReceived: videoBytes, framesDecoded: 10 }],
+      ]),
+  };
+
+  const flowInitial = await rtc.verifyMediaFlow();
+  assert.equal(flowInitial.audioFlowing, true);
+  assert.equal(flowInitial.videoFlowing, true);
+
+  // Audio keeps increasing while video bytes freeze at 5000 (cumulative > 0, delta == 0)
+  const tracker = new RemoteVideoHealthTracker({ minConsecutiveSamples: 3, minStallDurationMs: 5000 });
+  audioBytes += 400;
+  const stall1 = await rtc.verifyMediaFlow();
+  assert.equal(stall1.audioFlowing, true);
+  assert.equal(stall1.videoFlowing, false);
+  const d1 = tracker.evaluate({ flow: stall1, nowMs: 1000 });
+  assert.equal(d1.status, "pending_stall_confirmation");
+  assert.equal(d1.shouldRequestIceRestart, false);
+
+  audioBytes += 400;
+  const d2 = tracker.evaluate({ flow: await rtc.verifyMediaFlow(), nowMs: 4000 });
+  assert.equal(d2.shouldRequestIceRestart, false);
+
+  audioBytes += 400;
+  const d3 = tracker.evaluate({ flow: await rtc.verifyMediaFlow(), nowMs: 7000 });
+  assert.equal(d3.status, "video_stalled_recover");
+  assert.equal(d3.shouldRequestIceRestart, true);
+
+  // 8. Receiver track.enabled=false alone does not prove remote camera off; explicit remoteCameraDisabled=true disables recovery
+  liveVideoTrack.enabled = false;
+  const disabledFlow = await rtc.verifyMediaFlow();
+  assert.equal(disabledFlow.remoteVideoTrackState, "disabled");
+  assert.equal(disabledFlow.remoteVideoExpected, true);
+  const dDisabled = tracker.evaluate({ flow: disabledFlow, remoteCameraDisabled: true, nowMs: 25000 });
+  assert.equal(dDisabled.status, "camera_disabled");
+  assert.equal(dDisabled.shouldRequestIceRestart, false);
+
+  // 9. Video RTP arriving (videoFlowing=true) while rendering element is detached/paused -> reattaches WITHOUT ICE restart
+  liveVideoTrack.enabled = true;
+  videoBytes += 3500;
+  const flowingAgain = await rtc.verifyMediaFlow();
+  assert.equal(flowingAgain.videoFlowing, true);
+  const dDetached = tracker.evaluate({
+    flow: flowingAgain,
+    videoElementStatus: {
+      attached: false,
+      matchingTrack: false,
+      paused: true,
+      readyState: 0,
+      videoWidth: 0,
+      videoHeight: 0,
+    },
+    nowMs: 28000,
+  });
+  assert.equal(dDetached.status, "element_detached_or_paused");
+  assert.equal(dDetached.shouldReattachVideoElement, true);
+  assert.equal(dDetached.shouldRequestIceRestart, false);
+});
+
+test("WebRTCService.verifyMediaFlow reports unknown and usingRelay=false when selected candidate pair is missing despite unrelated succeeded relay pair", async () => {
+  const rtc = new WebRTCService();
+  (rtc as any).peerConnection = {
+    signalingState: "stable",
+    connectionState: "connected",
+    iceConnectionState: "connected",
+    getStats: async () =>
+      new Map<string, any>([
+        ["loc_relay", { id: "loc_relay", type: "local-candidate", candidateType: "relay", protocol: "tcp" }],
+        ["rem_relay", { id: "rem_relay", type: "remote-candidate", candidateType: "relay", protocol: "tcp" }],
+        // Unrelated succeeded relay pair WITHOUT transport.selectedCandidatePairId, selected=true, or nominated=true
+        ["pair_unselected_relay", { id: "pair_unselected_relay", type: "candidate-pair", state: "succeeded", localCandidateId: "loc_relay", remoteCandidateId: "rem_relay" }],
+        ["rtp1", { id: "rtp1", type: "inbound-rtp", kind: "audio", bytesReceived: 1024 }],
+      ]),
+  };
+
+  const flow = await rtc.verifyMediaFlow();
+  assert.equal(flow.usingRelay, false);
+  assert.equal(flow.localCandidateType, "unknown");
+  assert.equal(flow.remoteCandidateType, "unknown");
+  assert.equal(flow.selectedProtocol, "unknown");
+  assert.equal(flow.selectedCandidatePairState, "unknown");
+});
+
+test("Remote ICE candidate queue preserves future ufrags, discards retired ufrags, retries recoverable failures, and parses per-media ufrags", async () => {
+  const mixedSdp = [
+    "v=0",
+    "a=ice-ufrag:sessFallback",
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+    "a=mid:audio0",
+    "a=ice-ufrag:ufragAudio",
+    "m=video 9 UDP/TLS/RTP/SAVPF 96",
+    "a=ice-ufrag:ufragVideo",
+    "a=mid:video1",
+  ].join("\r\n");
+  const parsed = parseSdpIceUfrags(mixedSdp);
+  assert.equal(parsed.sessionUfrag, "sessFallback");
+  assert.equal(parsed.mediaUfrags.get("audio0"), "ufragAudio");
+  assert.equal(parsed.mediaUfrags.get("video1"), "ufragVideo");
+  assert.equal(parsed.byMlineIndex.get(0), "ufragAudio");
+  assert.equal(parsed.byMlineIndex.get(1), "ufragVideo");
+
+  const added: any[] = [];
+  let currentRemoteDesc: any = null;
+  let failNextAdd = false;
+  const fakePc: any = {
+    signalingState: "have-local-offer",
+    connectionState: "connecting",
+    iceConnectionState: "checking",
+    get remoteDescription() {
+      return currentRemoteDesc;
+    },
+    async setRemoteDescription(desc: any) {
+      currentRemoteDesc = desc;
+      fakePc.signalingState = "stable";
+    },
+    async setLocalDescription() {},
+    async createAnswer() {
+      return { type: "answer", sdp: "v=0\r\na=ice-ufrag:ansGen\r\n" };
+    },
+    async addIceCandidate(cand: any) {
+      if (failNextAdd) {
+        failNextAdd = false;
+        const err = new Error("Transient ICE state");
+        err.name = "OperationError";
+        throw err;
+      }
+      added.push(cand);
+    },
+    getSenders() { return []; },
+    getTransceivers() { return []; },
+    close() {},
+  };
+
+  const prevGlobals = {
+    RTCPeerConnection: (globalThis as any).RTCPeerConnection,
+    RTCSessionDescription: (globalThis as any).RTCSessionDescription,
+    RTCIceCandidate: (globalThis as any).RTCIceCandidate,
+    MediaStream: (globalThis as any).MediaStream,
+  };
+  (globalThis as any).RTCPeerConnection = function () { return fakePc; };
+  (globalThis as any).RTCSessionDescription = class { constructor(init: any) { Object.assign(this, init); } };
+  (globalThis as any).RTCIceCandidate = class { constructor(init: any) { Object.assign(this, init); } };
+  (globalThis as any).MediaStream = class {
+    tracks: any[] = [];
+    getTracks() { return this.tracks; }
+    getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+    getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+    addTrack(t: any) { this.tracks.push(t); }
+    removeTrack(t: any) { this.tracks = this.tracks.filter((x) => x !== t); }
+  };
+
+  try {
+    const caller = new WebRTCService();
+    caller.initPeerConnection(undefined, null, { enableVideo: true, isAnswerer: false });
+
+    // Apply gen1 remote answer with per-media ufrags
+    await caller.setRemoteAnswer([
+      "v=0",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "a=mid:0",
+      "a=ice-ufrag:g1Audio",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96",
+      "a=mid:1",
+      "a=ice-ufrag:g1Video",
+    ].join("\r\n"));
+
+    // 1. Future-ufrag candidate remains queued while g1 is active
+    const futureCand = {
+      candidate: "candidate:10 1 udp 2122260223 10.0.1.10 5000 typ host",
+      sdpMid: "0",
+      sdpMLineIndex: 0,
+      usernameFragment: "g2Audio",
+    };
+    await caller.addIceCandidate(futureCand);
+    assert.equal(added.length, 0);
+    assert.equal((caller as any).pendingCandidates.length, 1);
+
+    // 6. Active per-media ufrag (mid:1 -> g1Video) matches immediately
+    await caller.addIceCandidate({
+      candidate: "candidate:11 1 udp 2122260223 10.0.1.11 5001 typ host",
+      sdpMid: "1",
+      sdpMLineIndex: 1,
+      usernameFragment: "g1Video",
+    });
+    assert.equal(added.length, 1);
+    assert.equal((caller as any).pendingCandidates.length, 1, "Future candidate must still remain queued");
+
+    // 4. Recoverable failure on current-gen addIceCandidate preserves candidate and succeeds on retry/flush
+    failNextAdd = true;
+    const retryCand = {
+      candidate: "candidate:12 1 udp 2122260223 10.0.1.12 5002 typ host",
+      sdpMid: "0",
+      sdpMLineIndex: 0,
+      usernameFragment: "g1Audio",
+    };
+    await caller.addIceCandidate(retryCand);
+    assert.equal((caller as any).pendingCandidates.length, 2);
+    await (caller as any).flushPendingCandidates();
+    assert.equal(added.length, 2, "Recoverable current-gen candidate succeeds on flush");
+    assert.equal((caller as any).pendingCandidates.length, 1, "Future g2Audio candidate preserved across g1 flush");
+
+    // 5. Candidate without usernameFragment applies under current generation & again after restart
+    const noUfragCand = { candidate: "candidate:13 1 udp 2122260223 10.0.1.13 5003 typ host", sdpMid: "0", sdpMLineIndex: 0 };
+    await caller.addIceCandidate(noUfragCand);
+    assert.equal(added.length, 3);
+
+    // 2. Move to g2 remote answer -> future g2Audio candidate flushes automatically
+    fakePc.signalingState = "have-local-offer";
+    await caller.setRemoteAnswer([
+      "v=0",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "a=mid:0",
+      "a=ice-ufrag:g2Audio",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96",
+      "a=mid:1",
+      "a=ice-ufrag:g2Video",
+    ].join("\r\n"));
+    assert.equal(added.length, 4, "Queued future g2 candidate must flush after matching g2 remote SDP");
+    assert.equal((caller as any).pendingCandidates.length, 0);
+
+    // 3. Stale/retired g1Audio candidate is discarded and not added to g2
+    await caller.addIceCandidate({
+      candidate: "candidate:14 1 udp 2122260223 10.0.1.14 5004 typ host",
+      sdpMid: "0",
+      sdpMLineIndex: 0,
+      usernameFragment: "g1Audio",
+    });
+    assert.equal(added.length, 4, "Retired g1 candidate must be discarded");
+
+    // 5b. Candidate without usernameFragment in g2 applies cleanly
+    await caller.addIceCandidate(noUfragCand);
+    assert.equal(added.length, 5);
+    caller.cleanup();
+  } finally {
+    (globalThis as any).RTCPeerConnection = prevGlobals.RTCPeerConnection;
+    (globalThis as any).RTCSessionDescription = prevGlobals.RTCSessionDescription;
+    (globalThis as any).RTCIceCandidate = prevGlobals.RTCIceCandidate;
+    (globalThis as any).MediaStream = prevGlobals.MediaStream;
+  }
+});
+
+test("Temporary remote video mute is separated from explicit camera disable and cleans up track listeners", async () => {
+  const listeners = new Map<string, Set<() => void>>();
+  const remoteTrack: any = {
+    kind: "video",
+    id: "rv_mute_test",
+    readyState: "live",
+    enabled: true,
+    muted: true,
+    stop() {},
+    addEventListener(ev: string, fn: () => void) {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev)!.add(fn);
+    },
+    removeEventListener(ev: string, fn: () => void) {
+      listeners.get(ev)?.delete(fn);
+    },
+  };
+
+  let videoBytes = 1000;
+  let audioBytes = 1000;
+  const fakePc: any = {
+    signalingState: "stable",
+    connectionState: "connected",
+    iceConnectionState: "connected",
+    getSenders() { return []; },
+    getTransceivers() { return [{ receiver: { track: remoteTrack }, direction: "sendrecv", currentDirection: "sendrecv" }]; },
+    getStats: async () =>
+      new Map<string, any>([
+        ["ra", { type: "inbound-rtp", kind: "audio", bytesReceived: audioBytes }],
+        ["rv", { type: "inbound-rtp", kind: "video", bytesReceived: videoBytes, framesDecoded: 5 }],
+      ]),
+    close() {},
+  };
+
+  const prevGlobals = {
+    RTCPeerConnection: (globalThis as any).RTCPeerConnection,
+    MediaStream: (globalThis as any).MediaStream,
+  };
+  (globalThis as any).RTCPeerConnection = function () { return fakePc; };
+  (globalThis as any).MediaStream = class {
+    tracks: any[];
+    constructor(init: any[] = []) { this.tracks = [...init]; }
+    getTracks() { return this.tracks; }
+    getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+    getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+    addTrack(t: any) { this.tracks.push(t); }
+    removeTrack(t: any) { this.tracks = this.tracks.filter((x) => x !== t); }
+  };
+
+  try {
+    const rtc = new WebRTCService();
+    rtc.initPeerConnection(undefined, null, { enableVideo: true, isAnswerer: false });
+    fakePc.ontrack({ track: remoteTrack, streams: [] });
+    assert.equal(listeners.get("mute")?.size, 1);
+    assert.equal(listeners.get("unmute")?.size, 1);
+    assert.equal(listeners.get("ended")?.size, 1);
+
+    const tracker = new RemoteVideoHealthTracker({
+      minConsecutiveSamples: 3,
+      minStallDurationMs: 5000,
+      tempMutedGraceMs: 4000,
+      cooldownMs: 10000,
+      maxRecoveries: 1,
+    });
+
+    // Baseline sample then stall while muted
+    await rtc.verifyMediaFlow();
+    audioBytes += 200;
+    const mutedFlow1 = await rtc.verifyMediaFlow();
+    assert.equal(mutedFlow1.remoteVideoTrackState, "muted");
+    assert.equal(mutedFlow1.remoteVideoExpected, true);
+
+    // 7. Temporary muted returns temporary_muted (not camera_disabled) within grace period
+    const dTemp1 = tracker.evaluate({ flow: mutedFlow1, nowMs: 1000 });
+    assert.equal(dTemp1.status, "temporary_muted");
+    assert.equal(dTemp1.shouldRequestIceRestart, false);
+
+    // 8. Unmute / live RTP resets temporary-muted condition
+    remoteTrack.muted = false;
+    videoBytes += 2000;
+    listeners.get("unmute")?.forEach((fn) => fn());
+    const unmutedFlow = await rtc.verifyMediaFlow();
+    assert.equal(unmutedFlow.videoFlowing, true);
+    const dHealthy = tracker.evaluate({ flow: unmutedFlow, nowMs: 3000 });
+    assert.equal(dHealthy.status, "healthy");
+
+    // 9. Explicit remoteCameraDisabled: true returns camera_disabled and never triggers ICE restart
+    const dExplicitOff = tracker.evaluate({ flow: unmutedFlow, remoteCameraDisabled: true, nowMs: 4000 });
+    assert.equal(dExplicitOff.status, "camera_disabled");
+    assert.equal(dExplicitOff.shouldRequestIceRestart, false);
+
+    // 10. Sustained temporary mute past tempMutedGraceMs triggers bounded recovery
+    remoteTrack.muted = true;
+    audioBytes += 200;
+    const mutedFlow2 = await rtc.verifyMediaFlow();
+    assert.equal(tracker.evaluate({ flow: mutedFlow2, nowMs: 10000 }).status, "temporary_muted");
+    const dRecover = tracker.evaluate({ flow: mutedFlow2, nowMs: 14500 });
+    assert.equal(dRecover.status, "video_stalled_recover");
+    assert.equal(dRecover.shouldRequestIceRestart, true);
+    assert.equal(tracker.evaluate({ flow: mutedFlow2, nowMs: 19000 }).status, "temporary_muted");
+    const dBounded = tracker.evaluate({ flow: mutedFlow2, nowMs: 23500 });
+    assert.equal(dBounded.status, "cooldown_or_bounded");
+    assert.equal(dBounded.shouldRequestIceRestart, false);
+
+    rtc.cleanup();
+    assert.equal(listeners.get("mute")?.size, 0);
+    assert.equal(listeners.get("unmute")?.size, 0);
+    assert.equal(listeners.get("ended")?.size, 0);
+  } finally {
+    (globalThis as any).RTCPeerConnection = prevGlobals.RTCPeerConnection;
+    (globalThis as any).MediaStream = prevGlobals.MediaStream;
+  }
+});
+
+test("attachCallNetworkMonitor preserves last active network across unknown gaps and ignores initial unknown status", async () => {
+  // 11. wifi -> unknown -> cellular transition detected
+  let cb1: ((s: { connected: boolean; connectionType: string }) => void) | null = null;
+  const rec1: Array<{ reason: string; force: boolean }> = [];
+  const stop1 = attachCallNetworkMonitor({
+    getCurrentStatus: async () => ({ connected: true, connectionType: "wifi" }),
+    onNetworkStatusChange: (fn) => { cb1 = fn; return () => { cb1 = null; }; },
+    getConnectionState: () => "connected",
+    getIceConnectionState: () => "connected",
+    settleDelayMs: 5,
+    onRecover: (reason, force) => rec1.push({ reason, force }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  cb1!({ connected: true, connectionType: "unknown" });
+  cb1!({ connected: true, connectionType: "cellular" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(rec1.length, 1, "wifi -> unknown -> cellular must still detect interface switch");
+  assert.equal(rec1[0].force, true);
+  stop1();
+
+  // 12. cellular -> unknown -> wifi transition detected
+  let cb2: ((s: { connected: boolean; connectionType: string }) => void) | null = null;
+  const rec2: Array<{ reason: string; force: boolean }> = [];
+  const stop2 = attachCallNetworkMonitor({
+    getCurrentStatus: async () => ({ connected: true, connectionType: "cellular" }),
+    onNetworkStatusChange: (fn) => { cb2 = fn; return () => { cb2 = null; }; },
+    getConnectionState: () => "connected",
+    getIceConnectionState: () => "connected",
+    settleDelayMs: 5,
+    onRecover: (reason, force) => rec2.push({ reason, force }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  cb2!({ connected: true, connectionType: "unknown" });
+  cb2!({ connected: true, connectionType: "wifi" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(rec2.length, 1, "cellular -> unknown -> wifi must still detect interface switch");
+  assert.equal(rec2[0].force, true);
+  stop2();
+
+  // 13. Initial unknown status followed by first known wifi does not trigger unnecessary restart
+  let cb3: ((s: { connected: boolean; connectionType: string }) => void) | null = null;
+  const rec3: Array<{ reason: string; force: boolean }> = [];
+  const stop3 = attachCallNetworkMonitor({
+    getCurrentStatus: async () => ({ connected: true, connectionType: "unknown" }),
+    onNetworkStatusChange: (fn) => { cb3 = fn; return () => { cb3 = null; }; },
+    getConnectionState: () => "connected",
+    getIceConnectionState: () => "connected",
+    settleDelayMs: 5,
+    onRecover: (reason, force) => rec3.push({ reason, force }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  cb3!({ connected: true, connectionType: "wifi" });
+  cb3!({ connected: true, connectionType: "unknown" });
+  cb3!({ connected: true, connectionType: "wifi" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(rec3.length, 0, "Initial unknown -> wifi -> unknown -> wifi must not trigger unnecessary restart");
+  stop3();
+});
+
+test("End-of-candidates respects generation/ufrag matching, deduplication, bounded recoverable retries, and permanent error discard", async () => {
+  const added: any[] = [];
+  let currentRemoteDesc: any = null;
+  let errorToThrow: Error | null = null;
+  let addAttempts = 0;
+
+  const fakePc: any = {
+    signalingState: "have-local-offer",
+    connectionState: "connecting",
+    iceConnectionState: "checking",
+    get remoteDescription() {
+      return currentRemoteDesc;
+    },
+    async setRemoteDescription(desc: any) {
+      currentRemoteDesc = desc;
+      fakePc.signalingState = "stable";
+    },
+    async setLocalDescription() {},
+    async addIceCandidate(cand: any) {
+      addAttempts += 1;
+      if (errorToThrow) {
+        throw errorToThrow;
+      }
+      added.push(cand);
+    },
+    getSenders() { return []; },
+    getTransceivers() { return []; },
+    close() {},
+  };
+
+  const prevGlobals = {
+    RTCPeerConnection: (globalThis as any).RTCPeerConnection,
+    RTCSessionDescription: (globalThis as any).RTCSessionDescription,
+    RTCIceCandidate: (globalThis as any).RTCIceCandidate,
+    MediaStream: (globalThis as any).MediaStream,
+  };
+  (globalThis as any).RTCPeerConnection = function () { return fakePc; };
+  (globalThis as any).RTCSessionDescription = class { constructor(init: any) { Object.assign(this, init); } };
+  (globalThis as any).RTCIceCandidate = class { constructor(init: any) { Object.assign(this, init); } };
+  (globalThis as any).MediaStream = class {
+    getTracks() { return []; }
+    getVideoTracks() { return []; }
+    getAudioTracks() { return []; }
+  };
+
+  try {
+    const rtc = new WebRTCService();
+    rtc.initPeerConnection(undefined, null, { enableVideo: true, isAnswerer: false });
+
+    // Pre-SDP ufragless EOC queues, flushes on gen1 SDP, and suppresses duplicate in same generation
+    const eocPre = { candidate: "", sdpMid: "0", sdpMLineIndex: 0 };
+    await rtc.addIceCandidate(eocPre);
+    assert.equal((rtc as any).pendingCandidates.length, 1);
+
+    await rtc.setRemoteAnswer("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=ice-ufrag:eocGen1\r\n");
+    assert.equal(added.length, 1);
+    assert.equal((rtc as any).pendingCandidates.length, 0);
+
+    // Same-generation duplicate is ignored
+    await rtc.addIceCandidate({ candidate: "", sdpMid: "0", sdpMLineIndex: 0 });
+    assert.equal(added.length, 1);
+
+    // Future-ufrag EOC queues until gen2 SDP arrives
+    await rtc.addIceCandidate({ candidate: "", sdpMid: "0", sdpMLineIndex: 0, usernameFragment: "eocGen2" });
+    assert.equal((rtc as any).pendingCandidates.length, 1);
+    assert.equal(added.length, 1);
+
+    fakePc.signalingState = "have-local-offer";
+    await rtc.setRemoteAnswer("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=ice-ufrag:eocGen2\r\n");
+    assert.equal(added.length, 2);
+    assert.equal((rtc as any).pendingCandidates.length, 0);
+
+    // Retired gen1 EOC is discarded
+    await rtc.addIceCandidate({ candidate: "", sdpMid: "0", sdpMLineIndex: 0, usernameFragment: "eocGen1" });
+    assert.equal(added.length, 2);
+    assert.equal((rtc as any).pendingCandidates.length, 0);
+
+    // Recoverable failure on EOC retries up to 2 times and succeeds when error clears
+    const eocRecoverable = { candidate: "", sdpMid: "1", sdpMLineIndex: 1, usernameFragment: "eocGen2" };
+    const opErr = new Error("Transient EOC failure");
+    opErr.name = "OperationError";
+    errorToThrow = opErr;
+    await rtc.addIceCandidate(eocRecoverable);
+    assert.equal((rtc as any).pendingCandidates.length, 1);
+
+    // Duplicate call while queued does not grow queue
+    await rtc.addIceCandidate({ candidate: "", sdpMid: "1", sdpMLineIndex: 1, usernameFragment: "eocGen2" });
+    assert.equal((rtc as any).pendingCandidates.length, 1);
+
+    errorToThrow = null;
+    await (rtc as any).flushPendingCandidates();
+    assert.equal(added.length, 3);
+    assert.equal((rtc as any).pendingCandidates.length, 0);
+
+    // Bounded retries: continuous recoverable error stops after max 2 retries (initial + 2 flushes = 3 calls)
+    addAttempts = 0;
+    errorToThrow = opErr;
+    const eocExhaust = { candidate: "", sdpMid: "2", sdpMLineIndex: 2, usernameFragment: "eocGen2" };
+    await rtc.addIceCandidate(eocExhaust);
+    assert.equal((rtc as any).pendingCandidates.length, 1);
+    await (rtc as any).flushPendingCandidates(); // retry #1
+    assert.equal((rtc as any).pendingCandidates.length, 1);
+    await (rtc as any).flushPendingCandidates(); // retry #2 -> exhausted and discarded
+    assert.equal(addAttempts, 3);
+    assert.equal((rtc as any).pendingCandidates.length, 0);
+
+    // Permanent failure (InvalidAccessError) is discarded immediately without queuing
+    const permErr = new Error("Bad mline");
+    permErr.name = "InvalidAccessError";
+    errorToThrow = permErr;
+    await rtc.addIceCandidate({ candidate: "", sdpMid: "3", sdpMLineIndex: 3, usernameFragment: "eocGen2" });
+    assert.equal((rtc as any).pendingCandidates.length, 0);
+
+    rtc.cleanup();
+  } finally {
+    (globalThis as any).RTCPeerConnection = prevGlobals.RTCPeerConnection;
+    (globalThis as any).RTCSessionDescription = prevGlobals.RTCSessionDescription;
+    (globalThis as any).RTCIceCandidate = prevGlobals.RTCIceCandidate;
+    (globalThis as any).MediaStream = prevGlobals.MediaStream;
+  }
+});
+
+
+
+
+
