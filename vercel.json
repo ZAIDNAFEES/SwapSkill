@@ -1,0 +1,20 @@
+{
+  "rewrites": [
+    {
+      "source": "/__/auth/(.*)",
+      "destination": "https://swapskill-abbe1.firebaseapp.com/__/auth/$1"
+    },
+    {
+      "source": "/__/firebase/(.*)",
+      "destination": "https://swapskill-abbe1.firebaseapp.com/__/firebase/$1"
+    },
+    {
+      "source": "/api/send-push",
+      "destination": "/api/notifications/send-push"
+    },
+    {
+      "source": "/((?!api/|__/).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

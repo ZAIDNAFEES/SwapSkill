@@ -1,0 +1,214 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import {
+  buildInitialRequestFields,
+  consolidateConversations,
+  getCanonicalParticipantKey,
+  getOtherParticipantId,
+  invalidateResolvedConversationCache,
+  isOutgoingPendingRequestForUser,
+  isPendingMessageRequestForUser,
+  normalizeLegacyChatDoc,
+  resolveMessageRequestTransition,
+  updateResolvedConversationCache,
+} from "../src/utils/conversationUtils";
+
+const ROOT = process.cwd();
+const readRepoFile = (relPath: string) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
+
+test("1-4. Messaging permissions matrix: neither, A->B, B->A => Message Request; mutual A<->B => Direct DM", () => {
+  // 1. Neither follows
+  assert.deepEqual(buildInitialRequestFields("newUserA", "existingUserB", false), {
+    requestStatus: "pending",
+    requestedBy: "newUserA",
+    requestedTo: "existingUserB",
+    isRequest: true,
+  });
+
+  // 2. A follows B only (non-mutual -> false)
+  const aToBOnly = buildInitialRequestFields("userA", "userB", false);
+  assert.equal(aToBOnly.requestStatus, "pending");
+  assert.equal(aToBOnly.isRequest, true);
+  assert.equal(isPendingMessageRequestForUser(aToBOnly, "userB"), true);
+  assert.equal(isOutgoingPendingRequestForUser(aToBOnly, "userA"), true);
+
+  // 3. B follows A only (non-mutual -> false)
+  const bToAOnly = buildInitialRequestFields("userA", "userB", false);
+  assert.equal(bToAOnly.requestStatus, "pending");
+  assert.equal(bToAOnly.isRequest, true);
+
+  // 4. Mutual follow (A <-> B -> true)
+  const mutual = buildInitialRequestFields("userA", "userB", true);
+  assert.deepEqual(mutual, { requestStatus: "accepted", isRequest: false });
+  assert.equal(isPendingMessageRequestForUser(mutual, "userB"), false);
+  assert.equal(isOutgoingPendingRequestForUser(mutual, "userA"), false);
+});
+
+test("5. Opening profile, followers list, new chat search, contact bar, or notes never creates empty Firestore conversations", () => {
+  const convUtils = readRepoFile("src/utils/conversationUtils.ts");
+  assert.match(convUtils, /export const resolveConversationPreview = async/);
+  assert.match(convUtils, /if \(!shouldCreateIfMissing\) \{\s*return \{[\s\S]*?isUnsavedStub:\s*true/);
+  // Default createIfMissing must be false when no non-empty initialLastMessage is passed
+  assert.match(
+    convUtils,
+    /const shouldCreateIfMissing =\s*options\?\.createIfMissing !== undefined\s*\?\s*options\.createIfMissing\s*:\s*Boolean\(typeof initialLastMessage === "string" && initialLastMessage\.trim\(\)\.length > 0\)/
+  );
+
+  const profileView = readRepoFile("src/components/ProfileView.tsx");
+  assert.doesNotMatch(profileView, /getOrCreateConversation/);
+  assert.match(profileView, /resolveConversationPreview/);
+
+  const followersView = readRepoFile("src/components/FollowersFollowingView.tsx");
+  assert.doesNotMatch(followersView, /getOrCreateConversation/);
+  assert.match(followersView, /resolveConversationPreview/);
+
+  const messagesView = readRepoFile("src/components/MessagesView.tsx");
+  assert.match(messagesView, /handleCreateNewConversation[\s\S]*?resolveConversationPreview/);
+  assert.match(messagesView, /onSelectContact[\s\S]*?resolveConversationPreview/);
+  assert.match(messagesView, /onOpenChat[\s\S]*?resolveConversationPreview/);
+});
+
+test("6. First message send awaits parent conversation creation before writing message subcollection", () => {
+  const messagesView = readRepoFile("src/components/MessagesView.tsx");
+  const sendSectionStart = messagesView.indexOf("const handleSendMessage");
+  const sendSectionEnd = messagesView.indexOf("const handleTogglePinChat");
+  const sendSection = messagesView.slice(sendSectionStart, sendSectionEnd);
+
+  assert.match(sendSection, /if \(activeChat\._isUnsavedStub && otherId\)[\s\S]*?createIfMissing:\s*true/);
+  assert.match(sendSection, /if \(wasPersistedNow \|\| Object\.keys\(requestStatusUpdate\)\.length > 0\) \{\s*await parentWritePromise;\s*\}/);
+  assert.ok(
+    sendSection.indexOf("await parentWritePromise;") < sendSection.indexOf("await addDoc(messagesRef, newMsgObj);"),
+    "Parent doc creation/update must be awaited before adding message subcollection doc"
+  );
+
+  const chatReplySvc = readRepoFile("src/services/chatReplyService.ts");
+  assert.ok(
+    chatReplySvc.indexOf("await setDoc(parentRef, parentPayload, { merge: true });") <
+      chatReplySvc.indexOf("addDoc(messagesColl, msgPayload)"),
+    "chatReplyService must await parentRef creation before writing message"
+  );
+});
+
+test("7-9. Accept, Delete/Decline, Recipient Reply, Outgoing Pending badge, and Preserved Accepted History", () => {
+  // Recipient accepts / replies to pending request
+  const pendingState = {
+    requestStatus: "pending" as const,
+    requestedBy: "alice",
+    requestedTo: "bob",
+    isRequest: true,
+  };
+  assert.deepEqual(resolveMessageRequestTransition(pendingState, "bob", "alice", false), {
+    requestStatus: "accepted",
+    isRequest: false,
+  });
+
+  // Sender follow-up remains pending until accepted
+  assert.deepEqual(resolveMessageRequestTransition(pendingState, "alice", "bob", false), {
+    requestStatus: "pending",
+    requestedBy: "alice",
+    requestedTo: "bob",
+    isRequest: true,
+  });
+
+  // Declined request is hidden for recipient and NOT accepted
+  const declined = { ...pendingState, requestStatus: "declined" as const, requestDeletedBy: ["bob"] };
+  assert.equal(isPendingMessageRequestForUser(declined, "bob"), false);
+  assert.equal(isOutgoingPendingRequestForUser(declined, "alice"), false);
+
+  // Existing accepted conversation always preserves accepted status regardless of follow status
+  const accepted = { requestStatus: "accepted" as const, isRequest: false };
+  assert.deepEqual(resolveMessageRequestTransition(accepted, "alice", "bob", false), {});
+  assert.deepEqual(resolveMessageRequestTransition(accepted, "bob", "alice", false), {});
+
+  // Outgoing pending request displays "Pending" status label and suppresses read receipts / unread badge in MessagesView
+  const messagesView = readRepoFile("src/components/MessagesView.tsx");
+  assert.match(messagesView, /isOutgoingPending[\s\S]*?<span>Pending<\/span>/);
+  assert.match(messagesView, /!isOutgoingPending &&[\s\S]*?c\.lastMessageStatus === "seen" &&[\s\S]*?otherUnread === 0/);
+  assert.match(messagesView, /!isOutgoingPending && unread > 0/);
+});
+
+test("10. Simultaneous requests share single canonical ID and atomic transaction guard", () => {
+  assert.equal(getCanonicalParticipantKey("user_z", "user_a"), "user_a_user_z");
+  assert.equal(getCanonicalParticipantKey("user_a", "user_z"), "user_a_user_z");
+
+  const convUtils = readRepoFile("src/utils/conversationUtils.ts");
+  assert.match(convUtils, /runTransaction\(db,\s*async\s*\(tx\)\s*=>/);
+  assert.match(convUtils, /const existingSnap = await tx\.get\(convRef\);\s*if \(existingSnap\.exists\(\)\)/);
+});
+
+test("11. Cache tracks request fields cleanly and invalidates on follow/unfollow", () => {
+  updateResolvedConversationCache("userA", "userB", {
+    chatId: "userA_userB",
+    isLegacy: false,
+    sourceDb: "primary",
+    requestStatus: "pending",
+    requestedBy: "userA",
+    requestedTo: "userB",
+    isRequest: true,
+  });
+  invalidateResolvedConversationCache("userA", "userB");
+
+  const appCtx = readRepoFile("src/context/AppContext.tsx");
+  assert.match(appCtx, /invalidateMutualFollowCache\(currentUserId, targetUserId\);\s*invalidateResolvedConversationCache\(currentUserId, targetUserId\);/);
+  assert.match(appCtx, /p\.requestStatus !== s\.requestStatus/);
+  assert.match(appCtx, /p\.isRequest !== s\.isRequest/);
+});
+
+test("12. Legacy uninitialized conversations preserve engaged history while empty stubs enforce mutual follow", () => {
+  const engagedLegacy = {
+    lastMessage: "Hey, ready for our guitar swap?",
+    lastMessageSenderId: "bob",
+  };
+  assert.deepEqual(resolveMessageRequestTransition(engagedLegacy, "alice", "bob", false), {
+    requestStatus: "accepted",
+    isRequest: false,
+  });
+
+  const emptyStub = {
+    lastMessage: "",
+    lastMessageSenderId: "alice",
+  };
+  assert.deepEqual(resolveMessageRequestTransition(emptyStub, "alice", "bob", false), {
+    requestStatus: "pending",
+    requestedBy: "alice",
+    requestedTo: "bob",
+    isRequest: true,
+  });
+
+  const legacyDoc = normalizeLegacyChatDoc(
+    {
+      participants: ["bob", "alice"],
+      lastMessage: "Old session message",
+      lastMessageSenderId: "bob",
+      lastMessageAt: 1700000000000,
+    },
+    "legacy_alice_bob",
+    { isLegacyCollection: true, dbSource: "legacyDefault" },
+    "alice"
+  )!;
+  const consolidated = consolidateConversations([legacyDoc], "alice");
+  assert.equal(consolidated.length, 1);
+  assert.equal(getOtherParticipantId(consolidated[0], "alice"), "bob");
+  assert.equal(consolidated[0].lastMessage, "Old session message");
+});
+
+test("13. Server handlers enforce block check, mutual follow, request transition, sorted participants, and read-receipt protection", () => {
+  const serverHandlers = readRepoFile("server/chatHandlers.ts");
+  assert.match(serverHandlers, /isIncomingPendingForMe[\s\S]*?skippedPendingRequest:\s*true/);
+  assert.match(serverHandlers, /isPairBlockedRest/);
+  assert.match(serverHandlers, /doesUserFollowTargetRest/);
+  assert.match(serverHandlers, /resolveServerRequestTransition/);
+  assert.match(serverHandlers, /\[effectiveSenderId,\s*targetRecipientId\]\.sort\(\)/);
+  assert.match(serverHandlers, /const notifType = isPendingRequest \? "message_request" : "chat"/);
+});
+
+test("14. Firestore rules enforce bilateral block checks, request transitions, and message creation guards", () => {
+  const rules = readRepoFile("firestore.rules");
+  assert.match(rules, /function isBlockedBetween\(uidA, uidB\)/);
+  assert.match(rules, /function canCreateMessageInParent\(coll, docId\)/);
+  assert.match(rules, /canCreateMessageInParent\('chats', chatId\)/);
+  assert.match(rules, /canCreateMessageInParent\('conversations', conversationId\)/);
+  assert.match(rules, /!isBlockedBetween\(data\.participantIds\[0\], data\.participantIds\[1\]\)/);
+});

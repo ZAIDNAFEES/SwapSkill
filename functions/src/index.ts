@@ -1,0 +1,378 @@
+import { initializeApp, getApps, getApp } from "firebase-admin/app";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
+import { getMessaging } from "firebase-admin/messaging";
+import { onDocumentCreated } from "firebase-functions/v2/firestore";
+
+const app = getApps().length ? getApp() : initializeApp();
+
+const PRIMARY_DB_ID = "ai-studio-swapskill-db6844d4-4c42-40a1-9e12-e79d9b221238";
+const ONLINE_WINDOW_MS = 120_000;
+
+function extractTimestampMs(val: any): number {
+  if (!val) return 0;
+  if (typeof val === "number") return val < 1e11 ? val * 1000 : val;
+  if (typeof val.toMillis === "function") return val.toMillis();
+  if (typeof val.seconds === "number") return val.seconds * 1000;
+  return 0;
+}
+
+function isCallLogPayload(msgData: FirebaseFirestore.DocumentData): boolean {
+  const txt = typeof msgData.text === "string" ? msgData.text.toLowerCase() : "";
+  return Boolean(
+    msgData.type === "call_log" ||
+      msgData.callType ||
+      txt.includes("missed voice call") ||
+      txt.includes("missed video call")
+  );
+}
+
+function buildMessagePreviewText(msgData: FirebaseFirestore.DocumentData): {
+  previewText: string;
+  fullText: string;
+} {
+  const rawText = typeof msgData.text === "string" ? msgData.text.trim() : "";
+  if (rawText) {
+    return {
+      previewText: rawText,
+      fullText: rawText.slice(0, 500),
+    };
+  }
+  const isVideo = Boolean(msgData.videoUrl || msgData.mediaType === "video");
+  if (msgData.isViewOnce) {
+    const isReplay = msgData.viewMode === "allow_replay";
+    const text = isReplay
+      ? isVideo
+        ? "Sent a replayable video 🎥"
+        : "Sent a replayable photo 📷"
+      : isVideo
+        ? "Sent a view once video 🎥"
+        : "Sent a view once photo 📷";
+    return { previewText: text, fullText: "" };
+  }
+  if (msgData.videoUrl) return { previewText: "Sent a video 🎥", fullText: "" };
+  if (msgData.imageUrl) return { previewText: "Sent a photo 📷", fullText: "" };
+  if (msgData.audioUrl) return { previewText: "Sent a voice note 🎙️", fullText: "" };
+  if (msgData.fileUrl) {
+    return {
+      previewText: `Sent a file 📎: ${msgData.fileName || "document"}`,
+      fullText: "",
+    };
+  }
+  return { previewText: "Sent you a message", fullText: "" };
+}
+
+async function getRecipientFcmTokens(
+  primaryDb: FirebaseFirestore.Firestore,
+  chatDb: FirebaseFirestore.Firestore,
+  recipientId: string
+): Promise<string[]> {
+  const tokenSet = new Set<string>();
+  const reads: Array<Promise<FirebaseFirestore.DocumentSnapshot | null>> = [
+    primaryDb.doc(`users/${recipientId}/security/tokens`).get().catch(() => null),
+    primaryDb.doc(`users/${recipientId}`).get().catch(() => null),
+  ];
+  if (chatDb !== primaryDb) {
+    reads.push(
+      chatDb.doc(`users/${recipientId}/security/tokens`).get().catch(() => null),
+      chatDb.doc(`users/${recipientId}`).get().catch(() => null)
+    );
+  }
+  const snaps = await Promise.all(reads);
+
+  const collect = (data: FirebaseFirestore.DocumentData | undefined) => {
+    if (!data) return;
+    if (typeof data.pushToken === "string" && data.pushToken.trim().length > 10) {
+      tokenSet.add(data.pushToken.trim());
+    }
+    if (Array.isArray(data.fcmTokens)) {
+      for (const t of data.fcmTokens) {
+        if (typeof t === "string" && t.trim().length > 10) {
+          tokenSet.add(t.trim());
+        }
+      }
+    }
+  };
+
+  for (const snap of snaps) {
+    collect(snap?.data());
+  }
+  return Array.from(tokenSet);
+}
+
+async function isPairBlocked(
+  primaryDb: FirebaseFirestore.Firestore,
+  uidA: string,
+  uidB: string
+): Promise<boolean> {
+  const [aBlockedB, bBlockedA] = await Promise.all([
+    primaryDb.doc(`users/${uidA}/blockedUsers/${uidB}`).get().catch(() => null),
+    primaryDb.doc(`users/${uidB}/blockedUsers/${uidA}`).get().catch(() => null),
+  ]);
+  return Boolean(aBlockedB?.exists || bBlockedA?.exists);
+}
+
+async function handleMessageCreated(
+  databaseId: string,
+  collectionName: "conversations" | "chats",
+  chatId: string,
+  msgId: string,
+  msgData: FirebaseFirestore.DocumentData | undefined
+): Promise<void> {
+  if (!msgData || msgData.deleted || msgData.isDeleted) return;
+
+  const senderId = String(msgData.senderId || "").trim();
+  if (!senderId) return;
+
+  const primaryDb = getFirestore(app, PRIMARY_DB_ID);
+  const chatDb =
+    databaseId === "(default)"
+      ? getFirestore(app)
+      : databaseId === PRIMARY_DB_ID
+        ? primaryDb
+        : getFirestore(app, databaseId);
+
+  const parentRef = chatDb.doc(`${collectionName}/${chatId}`);
+  const msgRef = chatDb.doc(`${collectionName}/${chatId}/messages/${msgId}`);
+
+  const parentSnap = await parentRef.get().catch(() => null);
+  const parentData = parentSnap?.data();
+  const participantIds = Array.isArray(parentData?.participantIds)
+    ? (parentData.participantIds as string[])
+    : [];
+
+  let recipientId = participantIds.find((id) => id && id !== senderId) || "";
+  if (!recipientId && chatId.includes("_")) {
+    const parts = chatId.split("_");
+    if (parts.length === 2) {
+      recipientId = parts[0] === senderId ? parts[1] : parts[0];
+    }
+  }
+  if (!recipientId || recipientId === senderId) return;
+
+  if (parentData?.requestStatus === "declined" || parentData?.requestStatus === "deleted") {
+    return;
+  }
+
+  // Skip notification, push, and delivery receipt if either user blocked the other
+  if (await isPairBlocked(primaryDb, senderId, recipientId)) {
+    return;
+  }
+
+  const createdAtMs =
+    extractTimestampMs(msgData.createdAt) ||
+    extractTimestampMs(msgData.clientTimestamp) ||
+    Date.now();
+  const isReq =
+    parentData?.requestStatus === "pending" ||
+    (Boolean(parentData?.isRequest) && parentData?.requestStatus !== "accepted");
+
+  let pushDelivered = false;
+  let recipientOnline = false;
+
+  // Skip activity notification & push for inline call logs
+  if (!isCallLogPayload(msgData)) {
+    const senderSnap = await primaryDb.doc(`users/${senderId}`).get().catch(() => null);
+    const senderData = senderSnap?.data();
+    const senderName =
+      (typeof msgData.senderName === "string" && msgData.senderName.trim()) ||
+      (typeof senderData?.fullName === "string" && senderData.fullName.trim()) ||
+      (typeof senderData?.username === "string" && senderData.username.trim()) ||
+      "Someone";
+    const senderPhoto =
+      (typeof msgData.senderPhoto === "string" && msgData.senderPhoto.trim()) ||
+      (typeof senderData?.photoURL === "string" && senderData.photoURL.trim()) ||
+      "";
+
+    const { previewText, fullText } = buildMessagePreviewText(msgData);
+    const notifMessage = isReq
+      ? `sent you a message request: "${previewText.slice(0, 50)}"`
+      : previewText;
+    const notifType = isReq ? "message_request" : "chat";
+
+    // Deduplicate notification + push deterministically using messageId as document ID
+    const dedupeKey =
+      (typeof msgData.clientMsgId === "string" && msgData.clientMsgId.trim()) || msgId;
+    const notifDocRef = primaryDb.doc(`users/${recipientId}/notifications/${dedupeKey}`);
+    let isFirstCreation = true;
+    try {
+      await notifDocRef.create({
+        type: notifType,
+        senderId,
+        senderName,
+        senderPhoto,
+        referenceId: chatId,
+        chatId,
+        messageId: msgId,
+        message: notifMessage,
+        read: false,
+        createdAt: FieldValue.serverTimestamp(),
+        createdTimestamp: createdAtMs,
+      });
+    } catch (err: any) {
+      if (err?.code === 6 || err?.code === "already-exists" || /already exists/i.test(String(err?.message || ""))) {
+        isFirstCreation = false;
+      } else {
+        console.warn("Could not write notification doc:", err);
+      }
+    }
+
+    if (isFirstCreation) {
+      const tokens = await getRecipientFcmTokens(primaryDb, chatDb, recipientId);
+      if (tokens.length > 0) {
+        const pushBody = isReq ? notifMessage : previewText.slice(0, 70);
+        const fcmData: Record<string, string> = {
+          type: notifType,
+          chatId,
+          messageId: msgId,
+          senderId,
+          senderName,
+          senderPhoto,
+          recipientId,
+          createdAtMs: String(createdAtMs),
+          ...(fullText ? { fullMessage: fullText } : {}),
+        };
+
+        const response = await getMessaging(app)
+          .sendEachForMulticast({
+            tokens,
+            notification: {
+              title: senderName,
+              body: pushBody,
+            },
+            data: fcmData,
+            android: {
+              priority: "high",
+              ttl: 2419_200_000,
+              notification: {
+                channelId: "swapskill_messages",
+                tag: `chat_${chatId}`,
+                sound: "default",
+              },
+            },
+          })
+          .catch((err) => {
+            console.warn("FCM chat push failed:", err);
+            return null;
+          });
+
+        if (response && response.responses.some((r) => r.success)) {
+          pushDelivered = true;
+        }
+      }
+    }
+  }
+
+  // Upgrade "sent" -> "delivered" when FCM succeeded or recipient presence is online
+  if (!msgData.isRead && msgData.status !== "seen" && msgData.status !== "delivered") {
+    if (!pushDelivered) {
+      const presenceSnap = await primaryDb.doc(`userPresence/${recipientId}`).get().catch(() => null);
+      if (presenceSnap?.exists) {
+        const pData = presenceSnap.data();
+        const lastSeenMs = extractTimestampMs(pData?.lastSeen);
+        recipientOnline =
+          pData?.status === "online" &&
+          (lastSeenMs === 0 || Date.now() - lastSeenMs < ONLINE_WINDOW_MS);
+      }
+    }
+
+    if (pushDelivered || recipientOnline) {
+      await chatDb.runTransaction(async (tx) => {
+        const latestMsg = await tx.get(msgRef);
+        if (!latestMsg.exists) return;
+        const latestData = latestMsg.data();
+        if (!latestData || latestData.isRead || latestData.status === "seen" || latestData.status === "delivered") {
+          return;
+        }
+
+        tx.update(msgRef, {
+          status: "delivered",
+          deliveredAt: FieldValue.serverTimestamp(),
+        });
+
+        const latestParent = await tx.get(parentRef);
+        if (latestParent.exists) {
+          const pData = latestParent.data();
+          if (
+            pData &&
+            pData.lastMessageSenderId === senderId &&
+            (!pData.lastMessageStatus || pData.lastMessageStatus === "sent")
+          ) {
+            tx.update(parentRef, { lastMessageStatus: "delivered" });
+          }
+        }
+      });
+    }
+  }
+}
+
+export const onConversationMessageCreated = onDocumentCreated(
+  {
+    document: "conversations/{chatId}/messages/{msgId}",
+    database: PRIMARY_DB_ID,
+    region: "us-central1",
+  },
+  async (event) => {
+    const { chatId, msgId } = event.params;
+    await handleMessageCreated(
+      PRIMARY_DB_ID,
+      "conversations",
+      chatId,
+      msgId,
+      event.data?.data()
+    );
+  }
+);
+
+export const onLegacyChatMessageCreated = onDocumentCreated(
+  {
+    document: "chats/{chatId}/messages/{msgId}",
+    database: PRIMARY_DB_ID,
+    region: "us-central1",
+  },
+  async (event) => {
+    const { chatId, msgId } = event.params;
+    await handleMessageCreated(
+      PRIMARY_DB_ID,
+      "chats",
+      chatId,
+      msgId,
+      event.data?.data()
+    );
+  }
+);
+
+export const onDefaultDbConversationMessageCreated = onDocumentCreated(
+  {
+    document: "conversations/{chatId}/messages/{msgId}",
+    database: "(default)",
+    region: "us-central1",
+  },
+  async (event) => {
+    const { chatId, msgId } = event.params;
+    await handleMessageCreated(
+      "(default)",
+      "conversations",
+      chatId,
+      msgId,
+      event.data?.data()
+    );
+  }
+);
+
+export const onDefaultDbChatMessageCreated = onDocumentCreated(
+  {
+    document: "chats/{chatId}/messages/{msgId}",
+    database: "(default)",
+    region: "us-central1",
+  },
+  async (event) => {
+    const { chatId, msgId } = event.params;
+    await handleMessageCreated(
+      "(default)",
+      "chats",
+      chatId,
+      msgId,
+      event.data?.data()
+    );
+  }
+);

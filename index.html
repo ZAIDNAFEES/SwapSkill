@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#1B4370" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="format-detection" content="telephone=no" />
+    <meta name="description" content="The world's most premium peer-to-peer skill exchange platform. Learn any skill, teach your crafts, and grow together." />
+    <meta property="og:title" content="SwapSkill" />
+    <meta property="og:description" content="The world's most premium peer-to-peer skill exchange platform. Learn any skill, teach your crafts, and grow together." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&display=swap" rel="stylesheet" />
+    <title>SwapSkill</title>
+  </head>
+  <body class="bg-[#F7F9FC] text-[#15202E] antialiased overflow-hidden select-none" style="margin:0;padding:0;overflow:hidden;background:#F7F9FC;">
+    <div id="root">
+      <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;height:100dvh;background:radial-gradient(circle at 14% 12%, rgba(27,67,112,0.09) 0%, transparent 46%), radial-gradient(circle at 88% 85%, rgba(196,154,69,0.08) 0%, transparent 48%), #F7F9FC;font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;-webkit-user-select:none;user-select:none;position:relative;">
+        <div style="width:84px;height:84px;border-radius:24px;background:linear-gradient(145deg,#235287 0%,#1B4370 100%);box-shadow:0 18px 38px rgba(27,67,112,0.22),0 0 0 1px rgba(199,213,228,0.45);display:flex;align-items:center;justify-content:center;">
+          <svg width="42" height="42" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M11 22C11 15.9249 15.9249 11 22 11H33M33 11L26.5 4.5M33 11L26.5 17.5" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M33 22C33 28.0751 28.0751 33 22 33H11M11 33L17.5 39.5M11 33L17.5 26.5" stroke="#BFD4EA" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div style="margin-top:22px;font-family:'Inter',-apple-system,BlinkMacSystemFont,sans-serif;font-weight:700;font-size:24px;letter-spacing:-0.03em;color:#15202E;">
+          SwapSkill
+        </div>
+        <div style="margin-top:6px;font-size:12px;font-weight:600;letter-spacing:0.06em;color:#526275;">
+          Skill Exchange Network
+        </div>
+        <div id="boot-fallback-action" style="display:none;margin-top:24px;flex-direction:column;align-items:center;gap:10px;max-width:260px;text-align:center;">
+          <div id="boot-fallback-msg" style="font-size:12px;color:#526275;line-height:1.45;">Taking longer than expected to load.</div>
+          <button type="button" onclick="try{sessionStorage.removeItem('swapskill_boot_retry_at');sessionStorage.removeItem('swapskill_chunk_reload_at');if(window.caches&&caches.keys){caches.keys().then(function(ks){ks.forEach(function(k){if(k!=='swap-auth-cache')caches.delete(k);});});}}catch(_){}window.location.reload();" style="padding:10px 20px;border-radius:12px;background:#1B4370;color:#FFFFFF;border:1px solid #153559;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 6px 16px rgba(27,67,112,0.22);">Reload App</button>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        try {
+          var search = window.location.search || '';
+          var path = window.location.pathname || '';
+          var hash = window.location.hash || '';
+          var isCallLaunch =
+            /^\/call\/[^/?#]+/.test(path) ||
+            /[?&](?:callId|autoAccept|alreadyAccepted|autoJoinLive)=/i.test(search) ||
+            /(?:callId|autoAccept|alreadyAccepted|autoJoinLive)=/i.test(hash);
+          if (isCallLaunch) {
+            document.documentElement.style.background = '#0B0C10';
+            document.body.style.background = '#0B0C10';
+            var rootEl = document.getElementById('root');
+            if (rootEl) {
+              var params = new URLSearchParams(search);
+              var callerName = (params.get('callerName') || '').trim();
+              var wrap = document.createElement('div');
+              wrap.style.cssText = 'display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;height:100dvh;background:#0B0C10;color:#FFFFFF;font-family:Inter,-apple-system,BlinkMacSystemFont,sans-serif;-webkit-user-select:none;user-select:none;';
+              if (callerName) {
+                var nameEl = document.createElement('div');
+                nameEl.style.cssText = 'font-size:22px;font-weight:600;letter-spacing:-0.02em;margin-bottom:10px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+                nameEl.textContent = callerName;
+                wrap.appendChild(nameEl);
+              }
+              var statusEl = document.createElement('div');
+              statusEl.style.cssText = 'display:flex;align-items:center;gap:8px;font-size:13px;font-weight:500;color:rgba(255,255,255,0.75);';
+              var dotEl = document.createElement('span');
+              dotEl.style.cssText = 'width:6px;height:6px;border-radius:9999px;background:#38BDF8;display:inline-block;';
+              var labelEl = document.createElement('span');
+              labelEl.textContent = 'Connecting...';
+              statusEl.appendChild(dotEl);
+              statusEl.appendChild(labelEl);
+              wrap.appendChild(statusEl);
+              rootEl.textContent = '';
+              rootEl.appendChild(wrap);
+            }
+          }
+        } catch (_) {}
+      })();
+    </script>
+    <script>
+      (function () {
+        var shown = false;
+        function clearStaleCaches() {
+          try {
+            if (window.caches && typeof window.caches.keys === 'function') {
+              window.caches.keys().then(function (keys) {
+                for (var i = 0; i < keys.length; i++) {
+                  if (keys[i] !== 'swap-auth-cache') {
+                    window.caches.delete(keys[i]);
+                  }
+                }
+              }).catch(function () {});
+            }
+          } catch (_) {}
+        }
+        function showFallback(msg) {
+          if (shown || window.__SWAPSKILL_BOOTED__) return;
+          var box = document.getElementById('boot-fallback-action');
+          var txt = document.getElementById('boot-fallback-msg');
+          if (!box) return;
+          shown = true;
+          if (txt && msg) txt.textContent = msg;
+          box.style.display = 'flex';
+        }
+        function tryAutoRecover(reason) {
+          if (window.__SWAPSKILL_BOOTED__) return;
+          clearStaleCaches();
+          try {
+            var k = 'swapskill_boot_retry_at';
+            var last = Number(sessionStorage.getItem(k) || '0');
+            var now = Date.now();
+            if (!last || now - last > 15000) {
+              sessionStorage.setItem(k, String(now));
+              window.location.reload();
+              return;
+            }
+          } catch (_) {}
+          showFallback(reason || 'Failed to load application modules.');
+        }
+        window.addEventListener('vite:preloadError', function (ev) {
+          if (window.__SWAPSKILL_BOOTED__) return;
+          if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+          tryAutoRecover('Unable to load latest app version. Tap Reload App.');
+        });
+        window.addEventListener('error', function (ev) {
+          if (window.__SWAPSKILL_BOOTED__) return;
+          var isScriptOrLinkEl = ev && ev.target && (ev.target.tagName === 'SCRIPT' || ev.target.tagName === 'LINK');
+          if (isScriptOrLinkEl) {
+            var src = ev.target.src || ev.target.href || '';
+            if (src && src.indexOf(window.location.origin) !== 0 && src.charAt(0) !== '/') return;
+            tryAutoRecover('Unable to load app modules. Tap Reload App.');
+            return;
+          }
+          var isRuntimeErr = typeof ErrorEvent !== 'undefined' && ev instanceof ErrorEvent;
+          if (!isRuntimeErr) return;
+          var msg = ev && ev.message ? String(ev.message) : '';
+          var lower = msg.toLowerCase();
+          if (lower.indexOf('module') !== -1 || lower.indexOf('chunk') !== -1 || lower.indexOf('import') !== -1) {
+            tryAutoRecover('Unable to load app modules. Tap Reload App.');
+          } else if (msg) {
+            showFallback('Something prevented the app from starting. Tap Reload App.');
+          }
+        }, true);
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (window.__SWAPSKILL_BOOTED__) return;
+          var r = ev && ev.reason;
+          var msg = r ? String((r && r.message) || r).toLowerCase() : '';
+          if (
+            msg.indexOf('dynamically imported module') !== -1 ||
+            msg.indexOf('importing a module') !== -1 ||
+            msg.indexOf('loading chunk') !== -1 ||
+            msg.indexOf('failed to fetch') !== -1
+          ) {
+            tryAutoRecover('Unable to load app modules. Tap Reload App.');
+          }
+        });
+        setTimeout(function () {
+          if (!window.__SWAPSKILL_BOOTED__) showFallback('Connection is taking longer than expected. Tap Reload App.');
+        }, 8000);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
