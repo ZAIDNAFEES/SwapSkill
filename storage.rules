@@ -1,0 +1,181 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidStorageId(id) {
+      return id is string &&
+        id.size() > 0 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerificationAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email == 'zaidnafees8321@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isSafeImage() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 15 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+    }
+
+    function isSafeMedia() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 25 * 1024 * 1024 &&
+        (
+          request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)') ||
+          request.resource.contentType.matches('audio/(mpeg|mp3|mp4|aac|ogg|wav|webm|m4a)') ||
+          request.resource.contentType.matches('video/(mp4|webm|quicktime)') ||
+          request.resource.contentType == 'application/pdf'
+        );
+    }
+
+    function isFirestoreDbChatParticipant(dbId, chatId) {
+      return isSignedIn() &&
+        isValidStorageId(chatId) && (
+          (
+            firestore.exists(/databases/$(dbId)/documents/chats/$(chatId)) &&
+            firestore.get(/databases/$(dbId)/documents/chats/$(chatId)).data.participantIds is list &&
+            request.auth.uid in firestore.get(/databases/$(dbId)/documents/chats/$(chatId)).data.participantIds
+          ) || (
+            firestore.exists(/databases/$(dbId)/documents/conversations/$(chatId)) &&
+            firestore.get(/databases/$(dbId)/documents/conversations/$(chatId)).data.participantIds is list &&
+            request.auth.uid in firestore.get(/databases/$(dbId)/documents/conversations/$(chatId)).data.participantIds
+          )
+        );
+    }
+
+    function isChatParticipant(chatId) {
+      return isFirestoreDbChatParticipant('ai-studio-swapskill-db6844d4-4c42-40a1-9e12-e79d9b221238', chatId) ||
+        isFirestoreDbChatParticipant('(default)', chatId);
+    }
+
+    function isBattleDbParticipant(dbId, battleId) {
+      return isSignedIn() &&
+        isValidStorageId(battleId) && (
+          (
+            firestore.exists(/databases/$(dbId)/documents/battles/$(battleId)) && (
+              firestore.get(/databases/$(dbId)/documents/battles/$(battleId)).data.creatorId == request.auth.uid ||
+              firestore.get(/databases/$(dbId)/documents/battles/$(battleId)).data.opponentId == request.auth.uid ||
+              request.auth.uid in firestore.get(/databases/$(dbId)/documents/battles/$(battleId)).data.get('participantIds', []) ||
+              request.auth.uid in firestore.get(/databases/$(dbId)/documents/battles/$(battleId)).data.get('judgeIds', [])
+            )
+          ) || (
+            firestore.exists(/databases/$(dbId)/documents/faceOffBattles/$(battleId)) && (
+              firestore.get(/databases/$(dbId)/documents/faceOffBattles/$(battleId)).data.creatorId == request.auth.uid ||
+              firestore.get(/databases/$(dbId)/documents/faceOffBattles/$(battleId)).data.opponentId == request.auth.uid ||
+              request.auth.uid in firestore.get(/databases/$(dbId)/documents/faceOffBattles/$(battleId)).data.get('participantIds', []) ||
+              request.auth.uid in firestore.get(/databases/$(dbId)/documents/faceOffBattles/$(battleId)).data.get('judgeIds', [])
+            )
+          )
+        );
+    }
+
+    function isBattleDbReadable(dbId, battleId) {
+      return isBattleDbParticipant(dbId, battleId) || (
+        isValidStorageId(battleId) && (
+          (
+            firestore.exists(/databases/$(dbId)/documents/battles/$(battleId)) &&
+            firestore.get(/databases/$(dbId)/documents/battles/$(battleId)).data.get('visibility', '') == 'public'
+          ) || (
+            firestore.exists(/databases/$(dbId)/documents/faceOffBattles/$(battleId)) &&
+            firestore.get(/databases/$(dbId)/documents/faceOffBattles/$(battleId)).data.get('isPublic', false) == true
+          )
+        )
+      );
+    }
+
+    function isBattleParticipant(battleId) {
+      return isBattleDbParticipant('ai-studio-swapskill-db6844d4-4c42-40a1-9e12-e79d9b221238', battleId) ||
+        isBattleDbParticipant('(default)', battleId);
+    }
+
+    function isBattleReadable(battleId) {
+      return isBattleDbReadable('ai-studio-swapskill-db6844d4-4c42-40a1-9e12-e79d9b221238', battleId) ||
+        isBattleDbReadable('(default)', battleId);
+    }
+
+    // Public profile avatars/covers; private subfolder stays owner-only
+    match /profiles/{userId}/private/{allPaths=**} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isSafeImage();
+      allow delete: if isOwner(userId);
+    }
+
+    match /profiles/{userId}/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(userId) && isSafeImage();
+      allow delete: if isOwner(userId);
+    }
+
+    // User storage hierarchy: explicit public/participant subpaths only; private & default paths are owner-only
+    match /users/{userId}/public/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(userId) && isSafeMedia();
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/chats/{chatId}/{allPaths=**} {
+      allow read: if isOwner(userId) || isChatParticipant(chatId);
+      allow create, update: if isOwner(userId) && isChatParticipant(chatId) && isSafeMedia();
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/battles/{battleId}/{allPaths=**} {
+      allow read: if isOwner(userId) || (isSignedIn() && isBattleReadable(battleId));
+      allow create, update: if isOwner(userId) && isBattleParticipant(battleId) && isSafeMedia();
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/verification/{allPaths=**} {
+      allow read: if isOwner(userId) || isVerificationAdmin();
+      allow create, update: if isOwner(userId) && isSafeMedia();
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/private/{allPaths=**} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isSafeMedia();
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/{allPaths=**} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isSafeMedia();
+      allow delete: if isOwner(userId);
+    }
+
+    match /chats/{chatId}/{allPaths=**} {
+      allow read: if isChatParticipant(chatId);
+      allow create, update: if isChatParticipant(chatId) && isSafeMedia();
+      allow delete: if isChatParticipant(chatId) &&
+        resource != null &&
+        resource.metadata != null &&
+        resource.metadata.get('ownerId', '') == request.auth.uid;
+    }
+
+    match /battles/{battleId}/{allPaths=**} {
+      allow read: if isSignedIn() && isBattleReadable(battleId);
+      allow create, update: if isBattleParticipant(battleId) && isSafeMedia();
+      allow delete: if isBattleParticipant(battleId) &&
+        resource != null &&
+        resource.metadata != null &&
+        resource.metadata.get('ownerId', '') == request.auth.uid;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
