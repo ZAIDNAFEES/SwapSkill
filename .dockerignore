@@ -1,0 +1,13 @@
+node_modules
+functions/node_modules
+android
+ios
+flutter_project
+tests
+.git
+.github
+.aistudio
+*.md
+*.log
+.env*
+!.env.example

@@ -1,0 +1,122 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace "com.swapskill.app"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "com.swapskill.app"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode ((project.findProperty('versionCode') ?: System.getenv('VERSION_CODE') ?: '1').toString().trim().toInteger())
+        versionName ((project.findProperty('versionName') ?: System.getenv('VERSION_NAME') ?: '1.0').toString().trim())
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    compileOptions {
+        encoding 'UTF-8'
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    def keystoreProperties = new Properties()
+    def rootKeystoreFile = rootProject.file('keystore.properties')
+    def appKeystoreFile = file('keystore.properties')
+    if (rootKeystoreFile.exists()) {
+        rootKeystoreFile.withInputStream { keystoreProperties.load(it) }
+    } else if (appKeystoreFile.exists()) {
+        appKeystoreFile.withInputStream { keystoreProperties.load(it) }
+    }
+
+    def releaseStoreFilePath = (keystoreProperties.getProperty('storeFile') ?: System.getenv('ANDROID_KEYSTORE_FILE') ?: '').toString().trim()
+    def releaseStorePassword = (keystoreProperties.getProperty('storePassword') ?: System.getenv('ANDROID_KEYSTORE_PASSWORD') ?: '').toString().trim()
+    def releaseKeyAlias = (keystoreProperties.getProperty('keyAlias') ?: System.getenv('ANDROID_KEY_ALIAS') ?: '').toString().trim()
+    def releaseKeyPassword = (keystoreProperties.getProperty('keyPassword') ?: System.getenv('ANDROID_KEY_PASSWORD') ?: '').toString().trim()
+    def resolvedReleaseStoreFile = releaseStoreFilePath ? (file(releaseStoreFilePath).exists() ? file(releaseStoreFilePath) : rootProject.file(releaseStoreFilePath)) : null
+    def hasReleaseSigning = Boolean.valueOf(
+        resolvedReleaseStoreFile != null &&
+        releaseStorePassword &&
+        releaseKeyAlias &&
+        releaseKeyPassword
+    )
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile resolvedReleaseStoreFile
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.debug
+        }
+        release {
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            } else {
+                logger.warn("Android release signing not configured. Set ANDROID_KEYSTORE_FILE/ANDROID_KEYSTORE_PASSWORD/ANDROID_KEY_ALIAS/ANDROID_KEY_PASSWORD or create an untracked android/keystore.properties.")
+            }
+        }
+    }
+    packaging {
+        resources {
+            excludes += [
+                'META-INF/DEPENDENCIES',
+                'META-INF/LICENSE',
+                'META-INF/LICENSE.txt',
+                'META-INF/license.txt',
+                'META-INF/NOTICE',
+                'META-INF/NOTICE.txt',
+                'META-INF/notice.txt',
+                'META-INF/ASL2.0',
+                'META-INF/*.kotlin_module'
+            ]
+        }
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core:$androidxCoreVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+    implementation "com.google.firebase:firebase-messaging:$firebaseMessagingVersion"
+    implementation 'com.android.installreferrer:installreferrer:2.2'
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}
